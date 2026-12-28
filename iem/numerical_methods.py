@@ -3,27 +3,31 @@
 All underlying numerical algorithms live in ``iem/numerical_methods_hpc.rs``
 (compiled to ``iem/libnumerical_methods_hpc.so``, linking system ``liblapacke``
 and using ``std::thread::scope`` for multicore parallelism). This module exposes
-a clean NumPy/SciPy Python interface over those Rust C-ABI entry points:
+a clean NumPy/SciPy Python interface over those Rust C-ABI entry points, organized
+in four composable layers documented in ``iem/NUMERICAL_METHODS.md`` and
+``iem/NUMERICAL_METHODS_HPC.md``:
 
-Core routines (``iem/NUMERICAL_METHODS.md``):
-- ``calculate_sparsity``
-- ``compute_svd``
-- ``invert_dense_matrix``, ``invert_sparse_matrix``, ``invert_matrix``
-- ``diagonalize_matrix``
-- ``explicit_euler_step``, ``implicit_euler_step``, ``midpoint_step``, ``rk4_step``
-- ``solve_ode``, ``solve_ode_pde``
+1. Linear algebra & ODE / ODE-PDE routines:
+   ``calculate_sparsity``, ``compute_svd``, ``invert_dense_matrix``,
+   ``invert_sparse_matrix``, ``invert_matrix``, ``diagonalize_matrix``,
+   ``explicit_euler_step``, ``implicit_euler_step``, ``midpoint_step``,
+   ``rk4_step``, ``solve_ode``, ``solve_ode_pde``, plus multicore sparse HPC
+   routines (``parallel_sparse_matvec``, ``parallel_sparse_solve_cg``,
+   ``parallel_sparse_solve_bicgstab``, ``parallel_sparse_lu_solve``,
+   ``parallel_solve_ode_pde_batch``, ``parallel_fd_jacobian``).
+2. Primitive matrix transformations:
+   ``matmul_dense``, ``transpose_dense``, ``build_rotation_matrix_3d``,
+   ``build_affine_matrix_3d``, ``apply_affine_transform``,
+   ``compute_pairwise_distance_matrix``.
+3. Primitive graph and spatial tree algorithms (CSR graphs):
+   ``graph_bfs``, ``graph_dfs``, ``graph_connected_components``,
+   ``graph_dijkstra``, ``build_radius_graph``, ``build_octree_graph``.
+4. Particle-based interaction and pusher methods built on layers 1-3:
+   ``direct_nbody_forces``, ``barnes_hut_forces``, ``short_range_forces``,
+   ``particle_mesh_forces``, ``boris_push_step``, ``velocity_verlet_step``.
 
-Multicore HPC routines (``iem/numerical_methods_hpc.rs``):
-- ``parallel_sparse_matvec``
-- ``parallel_sparse_solve_cg``
-- ``parallel_sparse_solve_bicgstab``
-- ``parallel_sparse_lu_solve``
-- ``parallel_solve_ode_pde_batch``
-- ``parallel_fd_jacobian``
-
-All time variables ``t`` and step sizes ``dt`` use consistent SI time units
-(seconds, s); state variables ``y`` and rates ``dy/dt`` carry consistent SI
-units determined by the calling physics module.
+All physical inputs and outputs follow consistent SI units (meters m, seconds s,
+kilograms kg, coulombs C, newtons N, volts V, tesla T).
 """
 
 from __future__ import annotations
@@ -38,27 +42,52 @@ from numpy.typing import ArrayLike, NDArray
 from scipy import sparse as scipy_sparse
 
 __all__ = [
+    "BFSResult",
+    "ConnectedComponentsResult",
+    "DEFAULT_BARNES_HUT_THETA",
     "DEFAULT_FD_EPS",
     "DEFAULT_IMPLICIT_MAX_ITER",
     "DEFAULT_IMPLICIT_TOL",
     "DEFAULT_KRYLOV_MAX_ITER",
     "DEFAULT_KRYLOV_TOL",
+    "DEFAULT_OCTREE_MAX_LEAF_SIZE",
     "DEFAULT_SINGULAR_TOL",
     "DEFAULT_SPARSITY_THRESHOLD",
     "DEFAULT_ZERO_TOL",
+    "DFSResult",
     "DiagonalizationResult",
+    "DijkstraResult",
     "KrylovSolution",
     "ODESolution",
+    "OctreeGraph",
+    "ParticleInteractionResult",
+    "ParticleMeshResult",
+    "ParticleStateStep",
     "SVDResult",
     "SparsityResult",
+    "VelocityVerletStep",
+    "apply_affine_transform",
+    "barnes_hut_forces",
+    "boris_push_step",
+    "build_affine_matrix_3d",
+    "build_octree_graph",
+    "build_radius_graph",
+    "build_rotation_matrix_3d",
     "calculate_sparsity",
+    "compute_pairwise_distance_matrix",
     "compute_svd",
     "diagonalize_matrix",
+    "direct_nbody_forces",
     "explicit_euler_step",
+    "graph_bfs",
+    "graph_connected_components",
+    "graph_dfs",
+    "graph_dijkstra",
     "implicit_euler_step",
     "invert_dense_matrix",
     "invert_matrix",
     "invert_sparse_matrix",
+    "matmul_dense",
     "midpoint_step",
     "parallel_fd_jacobian",
     "parallel_solve_ode_pde_batch",
@@ -66,9 +95,13 @@ __all__ = [
     "parallel_sparse_matvec",
     "parallel_sparse_solve_bicgstab",
     "parallel_sparse_solve_cg",
+    "particle_mesh_forces",
     "rk4_step",
+    "short_range_forces",
     "solve_ode",
     "solve_ode_pde",
+    "transpose_dense",
+    "velocity_verlet_step",
 ]
 
 # ---------------------------------------------------------------------------
@@ -83,6 +116,8 @@ DEFAULT_IMPLICIT_MAX_ITER: int = 50
 DEFAULT_FD_EPS: float = 1e-7
 DEFAULT_KRYLOV_TOL: float = 1e-10
 DEFAULT_KRYLOV_MAX_ITER: int = 1000
+DEFAULT_BARNES_HUT_THETA: float = 0.5
+DEFAULT_OCTREE_MAX_LEAF_SIZE: int = 1
 
 _STATUS_OK = 0
 _STATUS_INVALID_ARG = 1
@@ -97,6 +132,12 @@ _METHOD_CODES: dict[str, int] = {
     "implicit_euler": 1,
     "midpoint": 2,
     "rk4": 3,
+}
+
+_POTENTIAL_CODES: dict[str, int] = {
+    "yukawa": 0,
+    "lennard_jones": 1,
+    "soft_coulomb": 2,
 }
 
 # ---------------------------------------------------------------------------
@@ -151,12 +192,86 @@ class KrylovSolution(NamedTuple):
     iterations: int
 
 
+class BFSResult(NamedTuple):
+    """Breadth-first search traversal order, hop distances, and parent tree."""
+
+    order: NDArray[np.intp]
+    distances: NDArray[np.int64]
+    parents: NDArray[np.int64]
+
+
+class DFSResult(NamedTuple):
+    """Depth-first search preorder, postorder, and parent tree."""
+
+    preorder: NDArray[np.intp]
+    postorder: NDArray[np.intp]
+    parents: NDArray[np.int64]
+
+
+class ConnectedComponentsResult(NamedTuple):
+    """Connected component count and per-node component labels."""
+
+    num_components: int
+    labels: NDArray[np.intp]
+
+
+class DijkstraResult(NamedTuple):
+    """Shortest-path distances and predecessor tree from Dijkstra's algorithm."""
+
+    distances: NDArray[np.float64]
+    parents: NDArray[np.int64]
+
+
+class OctreeGraph(NamedTuple):
+    """3D Octree CSR tree graph with node geometry and multipole expansions."""
+
+    adjacency: scipy_sparse.csr_matrix
+    cell_centers: NDArray[np.float64]
+    half_widths: NDArray[np.float64]
+    com: NDArray[np.float64]
+    monopoles: NDArray[np.float64]
+    dipoles: NDArray[np.float64]
+    quadrupoles: NDArray[np.float64]
+    leaf_counts: NDArray[np.intp]
+
+
+class ParticleInteractionResult(NamedTuple):
+    """Per-particle forces [N] and potentials/energies from a particle solver."""
+
+    forces: NDArray[np.float64]
+    potentials: NDArray[np.float64]
+
+
+class ParticleMeshResult(NamedTuple):
+    """Per-particle forces [N], potentials, and CG iteration count from PIC."""
+
+    forces: NDArray[np.float64]
+    potentials: NDArray[np.float64]
+    cg_iterations: int
+
+
+class ParticleStateStep(NamedTuple):
+    """Updated particle positions [m] and velocities [m/s]."""
+
+    positions: NDArray[np.float64]
+    velocities: NDArray[np.float64]
+
+
+class VelocityVerletStep(NamedTuple):
+    """Updated positions [m], velocities [m/s], and forces [N] from Velocity Verlet."""
+
+    positions: NDArray[np.float64]
+    velocities: NDArray[np.float64]
+    forces: NDArray[np.float64]
+
+
 # ---------------------------------------------------------------------------
 # C-ABI ctypes structs, callback signatures, and shared library loader
 # ---------------------------------------------------------------------------
 
 _C_DOUBLE_P = ctypes.POINTER(ctypes.c_double)
 _C_SIZE_T_P = ctypes.POINTER(ctypes.c_size_t)
+_C_INT64_P = ctypes.POINTER(ctypes.c_int64)
 _USIZE_DTYPE = np.dtype(np.uintp)
 
 _RHS_CB_TYPE = ctypes.CFUNCTYPE(
@@ -195,6 +310,22 @@ class _CCsrMatrixOut(ctypes.Structure):
         ("indptr", _C_SIZE_T_P),
         ("indices", _C_SIZE_T_P),
         ("data", _C_DOUBLE_P),
+    ]
+
+
+class _COctreeOut(ctypes.Structure):
+    _fields_ = [
+        ("num_nodes", ctypes.c_size_t),
+        ("num_edges", ctypes.c_size_t),
+        ("child_indptr", _C_SIZE_T_P),
+        ("child_indices", _C_SIZE_T_P),
+        ("cell_centers", _C_DOUBLE_P),
+        ("half_widths", _C_DOUBLE_P),
+        ("com", _C_DOUBLE_P),
+        ("monopoles", _C_DOUBLE_P),
+        ("dipoles", _C_DOUBLE_P),
+        ("quadrupoles", _C_DOUBLE_P),
+        ("leaf_counts", _C_SIZE_T_P),
     ]
 
 
@@ -496,6 +627,233 @@ def _load_rust_library() -> ctypes.CDLL:
         _C_DOUBLE_P,
     ]
     lib.iem_fd_jacobian_parallel.restype = ctypes.c_int
+
+    # Layer 2: primitive matrix transformations
+    lib.iem_matmul_dense_f64.argtypes = [
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+    ]
+    lib.iem_matmul_dense_f64.restype = ctypes.c_int
+
+    lib.iem_transpose_dense_f64.argtypes = [
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+    ]
+    lib.iem_transpose_dense_f64.restype = ctypes.c_int
+
+    lib.iem_rotation_matrix_3d.argtypes = [_C_DOUBLE_P, ctypes.c_double, _C_DOUBLE_P]
+    lib.iem_rotation_matrix_3d.restype = ctypes.c_int
+
+    lib.iem_affine_matrix_3d.argtypes = [
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        ctypes.c_double,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+    ]
+    lib.iem_affine_matrix_3d.restype = ctypes.c_int
+
+    lib.iem_apply_affine_3d_parallel.argtypes = [
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+    ]
+    lib.iem_apply_affine_3d_parallel.restype = ctypes.c_int
+
+    lib.iem_pairwise_distances_parallel.argtypes = [
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+    ]
+    lib.iem_pairwise_distances_parallel.restype = ctypes.c_int
+
+    # Layer 3: primitive graph and spatial tree algorithms
+    lib.iem_graph_bfs.argtypes = [
+        ctypes.c_size_t,
+        _C_SIZE_T_P,
+        _C_SIZE_T_P,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        _C_SIZE_T_P,
+        _C_SIZE_T_P,
+        _C_INT64_P,
+        _C_INT64_P,
+    ]
+    lib.iem_graph_bfs.restype = ctypes.c_int
+
+    lib.iem_graph_dfs.argtypes = [
+        ctypes.c_size_t,
+        _C_SIZE_T_P,
+        _C_SIZE_T_P,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        _C_SIZE_T_P,
+        _C_SIZE_T_P,
+        _C_SIZE_T_P,
+        _C_INT64_P,
+    ]
+    lib.iem_graph_dfs.restype = ctypes.c_int
+
+    lib.iem_graph_connected_components.argtypes = [
+        ctypes.c_size_t,
+        _C_SIZE_T_P,
+        _C_SIZE_T_P,
+        ctypes.c_size_t,
+        _C_SIZE_T_P,
+        _C_SIZE_T_P,
+    ]
+    lib.iem_graph_connected_components.restype = ctypes.c_int
+
+    lib.iem_graph_dijkstra.argtypes = [
+        ctypes.c_size_t,
+        _C_SIZE_T_P,
+        _C_SIZE_T_P,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+        _C_INT64_P,
+    ]
+    lib.iem_graph_dijkstra.restype = ctypes.c_int
+
+    lib.iem_build_radius_graph_parallel.argtypes = [
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_double,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.POINTER(_CCsrMatrixOut),
+    ]
+    lib.iem_build_radius_graph_parallel.restype = ctypes.c_int
+
+    lib.iem_build_octree_f64.argtypes = [
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(_COctreeOut),
+    ]
+    lib.iem_build_octree_f64.restype = ctypes.c_int
+
+    lib.iem_free_octree_f64.argtypes = [ctypes.POINTER(_COctreeOut)]
+    lib.iem_free_octree_f64.restype = None
+
+    # Layer 4: particle-based interaction and trajectory methods
+    lib.iem_direct_nbody_parallel.argtypes = [
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+    ]
+    lib.iem_direct_nbody_parallel.restype = ctypes.c_int
+
+    lib.iem_barnes_hut_parallel.argtypes = [
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_int,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+    ]
+    lib.iem_barnes_hut_parallel.restype = ctypes.c_int
+
+    lib.iem_short_range_forces_parallel.argtypes = [
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_double,
+        ctypes.c_int,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_double,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+    ]
+    lib.iem_short_range_forces_parallel.restype = ctypes.c_int
+
+    lib.iem_particle_mesh_parallel.argtypes = [
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        _C_SIZE_T_P,
+    ]
+    lib.iem_particle_mesh_parallel.restype = ctypes.c_int
+
+    lib.iem_boris_push_parallel.argtypes = [
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_double,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+    ]
+    lib.iem_boris_push_parallel.restype = ctypes.c_int
+
+    lib.iem_velocity_verlet_drift_parallel.argtypes = [
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_double,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+    ]
+    lib.iem_velocity_verlet_drift_parallel.restype = ctypes.c_int
+
+    lib.iem_velocity_verlet_kick_parallel.argtypes = [
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        _C_DOUBLE_P,
+        ctypes.c_size_t,
+        ctypes.c_double,
+        ctypes.c_size_t,
+        _C_DOUBLE_P,
+    ]
+    lib.iem_velocity_verlet_kick_parallel.restype = ctypes.c_int
 
     return lib
 
@@ -1410,3 +1768,740 @@ def parallel_fd_jacobian(
     )
     _check_status(status, "parallel_fd_jacobian", err_box)
     return jac_out
+
+
+# ---------------------------------------------------------------------------
+# Layer 2: Primitive matrix transformation wrappers (Rust core)
+# ---------------------------------------------------------------------------
+
+
+def _as_vec3_f64(vec: ArrayLike, name: str) -> NDArray[np.float64]:
+    arr = np.asarray(vec, dtype=np.float64)
+    if arr.shape != (3,):
+        raise ValueError(f"Expected {name} of shape (3,), got {arr.shape}.")
+    return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _as_points_3d(points: ArrayLike, name: str = "positions") -> NDArray[np.float64]:
+    arr = np.asarray(points, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != 3 or arr.shape[0] == 0:
+        raise ValueError(f"Expected {name} of shape (N, 3) with N >= 1, got {arr.shape}.")
+    return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _as_particle_scalar_array(
+    values: Union[float, ArrayLike],
+    n: int,
+    name: str,
+) -> NDArray[np.float64]:
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.ndim == 0:
+        return np.full(n, float(arr), dtype=np.float64)
+    if arr.shape != (n,):
+        raise ValueError(f"Expected {name} of shape ({n},) or scalar, got {arr.shape}.")
+    return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _as_particle_vec3_array(
+    values: ArrayLike,
+    n: int,
+    name: str,
+) -> NDArray[np.float64]:
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.shape == (3,):
+        return np.ascontiguousarray(np.broadcast_to(arr, (n, 3)), dtype=np.float64)
+    if arr.shape != (n, 3):
+        raise ValueError(f"Expected {name} of shape ({n}, 3) or (3,), got {arr.shape}.")
+    return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _ptr_i64(arr: NDArray[np.int64]) -> _C_INT64_P:
+    if arr.size == 0:
+        return ctypes.cast(0, _C_INT64_P)
+    return arr.ctypes.data_as(_C_INT64_P)
+
+
+def matmul_dense(
+    a: MatrixLike,
+    b: MatrixLike,
+    num_threads: int = 0,
+) -> NDArray[np.float64]:
+    """Compute dense matrix product ``C = A @ B`` in Rust (multicore)."""
+    a_arr = _as_contiguous_2d(a)
+    b_arr = _as_contiguous_2d(b)
+    if np.iscomplexobj(a_arr) or np.iscomplexobj(b_arr):
+        raise ValueError("matmul_dense expects real float64 matrices.")
+    m, k = a_arr.shape
+    k2, n = b_arr.shape
+    if k != k2:
+        raise ValueError(f"Incompatible shapes for matmul_dense: {a_arr.shape} and {b_arr.shape}.")
+
+    c_out = np.empty((m, n), dtype=np.float64)
+    status = _LIB.iem_matmul_dense_f64(
+        _ptr_f64(a_arr),
+        _ptr_f64(b_arr),
+        m,
+        k,
+        n,
+        int(num_threads),
+        _ptr_f64(c_out),
+    )
+    _check_status(status, "matmul_dense")
+    return c_out
+
+
+def transpose_dense(matrix: MatrixLike) -> NDArray[np.float64]:
+    """Compute tiled dense matrix transpose ``A^T`` in Rust."""
+    arr = _as_contiguous_2d(matrix)
+    if np.iscomplexobj(arr):
+        raise ValueError("transpose_dense expects a real float64 matrix.")
+    nrows, ncols = arr.shape
+    out = np.empty((ncols, nrows), dtype=np.float64)
+    status = _LIB.iem_transpose_dense_f64(_ptr_f64(arr), nrows, ncols, _ptr_f64(out))
+    _check_status(status, "transpose_dense")
+    return out
+
+
+def build_rotation_matrix_3d(axis: ArrayLike, angle_rad: float) -> NDArray[np.float64]:
+    """Construct 3x3 Rodrigues rotation matrix ``R(axis, angle_rad)`` in SO(3) in Rust.
+
+    See ``iem/NUMERICAL_METHODS.md`` (Primitive Matrix Transformations).
+    ``angle_rad`` is in radians [rad].
+    """
+    axis_arr = _as_vec3_f64(axis, "axis")
+    rot_out = np.empty((3, 3), dtype=np.float64)
+    status = _LIB.iem_rotation_matrix_3d(
+        _ptr_f64(axis_arr),
+        float(angle_rad),
+        _ptr_f64(rot_out),
+    )
+    _check_status(status, "build_rotation_matrix_3d")
+    return rot_out
+
+
+def build_affine_matrix_3d(
+    scale: ArrayLike = (1.0, 1.0, 1.0),
+    axis: ArrayLike = (0.0, 0.0, 1.0),
+    angle_rad: float = 0.0,
+    translation: ArrayLike = (0.0, 0.0, 0.0),
+) -> NDArray[np.float64]:
+    """Construct 4x4 homogeneous affine matrix ``T = [[R * diag(scale), t], [0, 1]]`` in Rust.
+
+    Reuses ``rotation_matrix_3d`` internally in Rust. ``angle_rad`` is in [rad]
+    and ``translation`` is in [m].
+    """
+    scale_arr = _as_vec3_f64(scale, "scale")
+    axis_arr = _as_vec3_f64(axis, "axis")
+    trans_arr = _as_vec3_f64(translation, "translation")
+    mat_out = np.empty((4, 4), dtype=np.float64)
+    status = _LIB.iem_affine_matrix_3d(
+        _ptr_f64(scale_arr),
+        _ptr_f64(axis_arr),
+        float(angle_rad),
+        _ptr_f64(trans_arr),
+        _ptr_f64(mat_out),
+    )
+    _check_status(status, "build_affine_matrix_3d")
+    return mat_out
+
+
+def apply_affine_transform(
+    transform_4x4: ArrayLike,
+    points: ArrayLike,
+    num_threads: int = 0,
+) -> NDArray[np.float64]:
+    """Apply a 4x4 affine matrix to ``(N, 3)`` 3D points in parallel in Rust."""
+    t_arr = np.ascontiguousarray(transform_4x4, dtype=np.float64)
+    if t_arr.shape != (4, 4):
+        raise ValueError(f"Expected transform_4x4 of shape (4, 4), got {t_arr.shape}.")
+    pts = _as_points_3d(points, "points")
+    out = np.empty_like(pts)
+    status = _LIB.iem_apply_affine_3d_parallel(
+        _ptr_f64(t_arr),
+        _ptr_f64(pts),
+        pts.shape[0],
+        int(num_threads),
+        _ptr_f64(out),
+    )
+    _check_status(status, "apply_affine_transform")
+    return out
+
+
+def compute_pairwise_distance_matrix(
+    x: ArrayLike,
+    y: ArrayLike | None = None,
+    box_lengths: ArrayLike | None = None,
+    num_threads: int = 0,
+) -> NDArray[np.float64]:
+    """Compute pairwise Euclidean distance matrix ``D[i, j] = ||x_i - y_j||_2`` in Rust.
+
+    Supports optional periodic box lengths ``box_lengths`` [m] (set an axis to
+    ``0.0`` for open boundary along that axis).
+    """
+    x_arr = np.ascontiguousarray(x, dtype=np.float64)
+    if x_arr.ndim != 2 or x_arr.shape[0] == 0 or x_arr.shape[1] == 0:
+        raise ValueError(f"Expected 2D non-empty array x, got shape {x_arr.shape}.")
+    if y is None:
+        y_arr = x_arr
+    else:
+        y_arr = np.ascontiguousarray(y, dtype=np.float64)
+        if y_arr.ndim != 2 or y_arr.shape[0] == 0 or y_arr.shape[1] != x_arr.shape[1]:
+            raise ValueError(
+                f"Expected 2D array y with {x_arr.shape[1]} columns, got shape {y_arr.shape}."
+            )
+
+    nx, dim = x_arr.shape
+    ny = y_arr.shape[0]
+    if box_lengths is not None:
+        bl_arr = np.ascontiguousarray(box_lengths, dtype=np.float64)
+        if bl_arr.shape != (dim,):
+            raise ValueError(f"Expected box_lengths of shape ({dim},), got {bl_arr.shape}.")
+        bl_ptr = _ptr_f64(bl_arr)
+    else:
+        bl_arr = None
+        bl_ptr = ctypes.cast(0, _C_DOUBLE_P)
+
+    dist_out = np.empty((nx, ny), dtype=np.float64)
+    status = _LIB.iem_pairwise_distances_parallel(
+        _ptr_f64(x_arr),
+        nx,
+        _ptr_f64(y_arr),
+        ny,
+        dim,
+        bl_ptr,
+        int(num_threads),
+        _ptr_f64(dist_out),
+    )
+    _check_status(status, "compute_pairwise_distance_matrix")
+    return dist_out
+
+
+# ---------------------------------------------------------------------------
+# Layer 3: Primitive graph and spatial tree wrappers (Rust core)
+# ---------------------------------------------------------------------------
+
+
+def graph_bfs(adjacency: MatrixLike, source: int) -> BFSResult:
+    """Run Breadth-First Search from ``source`` on a square CSR graph in Rust."""
+    n, _, indptr, indices, _ = _as_csr_buffers(adjacency, require_square=True)
+    if source < 0 or source >= n:
+        raise ValueError(f"source must be in [0, {n - 1}], got {source}.")
+
+    order_buf = np.empty(n, dtype=_USIZE_DTYPE)
+    order_len = ctypes.c_size_t(0)
+    dist_buf = np.empty(n, dtype=np.int64)
+    parent_buf = np.empty(n, dtype=np.int64)
+
+    status = _LIB.iem_graph_bfs(
+        n,
+        _ptr_usize(indptr),
+        _ptr_usize(indices),
+        indices.size,
+        int(source),
+        _ptr_usize(order_buf),
+        ctypes.byref(order_len),
+        _ptr_i64(dist_buf),
+        _ptr_i64(parent_buf),
+    )
+    _check_status(status, "graph_bfs")
+    visited_n = int(order_len.value)
+    return BFSResult(
+        order=order_buf[:visited_n].astype(np.intp, copy=True),
+        distances=dist_buf,
+        parents=parent_buf,
+    )
+
+
+def graph_dfs(adjacency: MatrixLike, source: int) -> DFSResult:
+    """Run iterative Depth-First Search from ``source`` on a CSR graph in Rust.
+
+    Returns both ``preorder`` and ``postorder`` traversals (reused internally by
+    ``Octree::build`` for bottom-up multipole aggregation).
+    """
+    n, _, indptr, indices, _ = _as_csr_buffers(adjacency, require_square=True)
+    if source < 0 or source >= n:
+        raise ValueError(f"source must be in [0, {n - 1}], got {source}.")
+
+    pre_buf = np.empty(n, dtype=_USIZE_DTYPE)
+    post_buf = np.empty(n, dtype=_USIZE_DTYPE)
+    visit_len = ctypes.c_size_t(0)
+    parent_buf = np.empty(n, dtype=np.int64)
+
+    status = _LIB.iem_graph_dfs(
+        n,
+        _ptr_usize(indptr),
+        _ptr_usize(indices),
+        indices.size,
+        int(source),
+        _ptr_usize(pre_buf),
+        _ptr_usize(post_buf),
+        ctypes.byref(visit_len),
+        _ptr_i64(parent_buf),
+    )
+    _check_status(status, "graph_dfs")
+    visited_n = int(visit_len.value)
+    return DFSResult(
+        preorder=pre_buf[:visited_n].astype(np.intp, copy=True),
+        postorder=post_buf[:visited_n].astype(np.intp, copy=True),
+        parents=parent_buf,
+    )
+
+
+def graph_connected_components(adjacency: MatrixLike) -> ConnectedComponentsResult:
+    """Find connected components of an undirected CSR graph in Rust (reuses BFS)."""
+    n, _, indptr, indices, _ = _as_csr_buffers(adjacency, require_square=True)
+    labels_buf = np.empty(n, dtype=_USIZE_DTYPE)
+    num_comp = ctypes.c_size_t(0)
+
+    status = _LIB.iem_graph_connected_components(
+        n,
+        _ptr_usize(indptr),
+        _ptr_usize(indices),
+        indices.size,
+        _ptr_usize(labels_buf),
+        ctypes.byref(num_comp),
+    )
+    _check_status(status, "graph_connected_components")
+    return ConnectedComponentsResult(
+        num_components=int(num_comp.value),
+        labels=labels_buf.astype(np.intp, copy=False),
+    )
+
+
+def graph_dijkstra(adjacency: MatrixLike, source: int) -> DijkstraResult:
+    """Compute single-source shortest paths on a non-negative weighted CSR graph in Rust."""
+    n, _, indptr, indices, weights = _as_csr_buffers(adjacency, require_square=True)
+    if source < 0 or source >= n:
+        raise ValueError(f"source must be in [0, {n - 1}], got {source}.")
+
+    dist_buf = np.empty(n, dtype=np.float64)
+    parent_buf = np.empty(n, dtype=np.int64)
+
+    status = _LIB.iem_graph_dijkstra(
+        n,
+        _ptr_usize(indptr),
+        _ptr_usize(indices),
+        _ptr_f64(weights),
+        weights.size,
+        int(source),
+        _ptr_f64(dist_buf),
+        _ptr_i64(parent_buf),
+    )
+    _check_status(status, "graph_dijkstra")
+    return DijkstraResult(distances=dist_buf, parents=parent_buf)
+
+
+def build_radius_graph(
+    positions: ArrayLike,
+    cutoff: float,
+    box_lengths: ArrayLike | None = None,
+    num_threads: int = 0,
+) -> scipy_sparse.csr_matrix:
+    """Build exact 3D radius neighbor graph ``0 < r_ij <= cutoff`` via Rust cell list.
+
+    Reuses ``affine_matrix_3d`` and ``apply_affine_3d_parallel`` internally in
+    Rust. Edge weights store pairwise Euclidean distances ``r_ij`` [m].
+    """
+    pts = _as_points_3d(positions, "positions")
+    n = pts.shape[0]
+    if box_lengths is not None:
+        bl_arr = _as_vec3_f64(box_lengths, "box_lengths")
+        bl_ptr = _ptr_f64(bl_arr)
+    else:
+        bl_arr = None
+        bl_ptr = ctypes.cast(0, _C_DOUBLE_P)
+
+    out = _CCsrMatrixOut()
+    status = _LIB.iem_build_radius_graph_parallel(
+        _ptr_f64(pts),
+        n,
+        float(cutoff),
+        bl_ptr,
+        int(num_threads),
+        ctypes.byref(out),
+    )
+    try:
+        _check_status(status, "build_radius_graph")
+        out_indptr = np.ctypeslib.as_array(out.indptr, shape=(out.nrows + 1,)).copy()
+        if out.nnz > 0:
+            out_indices = np.ctypeslib.as_array(out.indices, shape=(out.nnz,)).copy()
+            out_data = np.ctypeslib.as_array(out.data, shape=(out.nnz,)).copy()
+        else:
+            out_indices = np.empty(0, dtype=_USIZE_DTYPE)
+            out_data = np.empty(0, dtype=np.float64)
+    finally:
+        _LIB.iem_free_csr_f64(ctypes.byref(out))
+
+    return scipy_sparse.csr_matrix(
+        (out_data, out_indices.astype(np.int64), out_indptr.astype(np.int64)),
+        shape=(n, n),
+    )
+
+
+def build_octree_graph(
+    positions: ArrayLike,
+    charges: ArrayLike,
+    max_leaf_size: int = DEFAULT_OCTREE_MAX_LEAF_SIZE,
+    num_threads: int = 0,
+) -> OctreeGraph:
+    """Build a 3D Octree CSR graph with postorder-DFS multipoles in Rust.
+
+    Reuses ``affine_matrix_3d``, ``apply_affine_3d_parallel``, and ``graph_dfs_fn``
+    internally in Rust to compute per-node monopole, dipole, and traceless
+    quadrupole moments around each node's absolute-charge-weighted center.
+    """
+    pts = _as_points_3d(positions, "positions")
+    n = pts.shape[0]
+    q_arr = _as_particle_scalar_array(charges, n, "charges")
+
+    out = _COctreeOut()
+    status = _LIB.iem_build_octree_f64(
+        _ptr_f64(pts),
+        _ptr_f64(q_arr),
+        n,
+        int(max_leaf_size),
+        int(num_threads),
+        ctypes.byref(out),
+    )
+    try:
+        _check_status(status, "build_octree_graph")
+        m = int(out.num_nodes)
+        e = int(out.num_edges)
+        indptr = np.ctypeslib.as_array(out.child_indptr, shape=(m + 1,)).copy()
+        if e > 0:
+            indices = np.ctypeslib.as_array(out.child_indices, shape=(e,)).copy()
+            edge_data = np.ones(e, dtype=np.float64)
+        else:
+            indices = np.empty(0, dtype=_USIZE_DTYPE)
+            edge_data = np.empty(0, dtype=np.float64)
+        centers = np.ctypeslib.as_array(out.cell_centers, shape=(m, 3)).copy()
+        half_widths = np.ctypeslib.as_array(out.half_widths, shape=(m,)).copy()
+        com = np.ctypeslib.as_array(out.com, shape=(m, 3)).copy()
+        monopoles = np.ctypeslib.as_array(out.monopoles, shape=(m,)).copy()
+        dipoles = np.ctypeslib.as_array(out.dipoles, shape=(m, 3)).copy()
+        quadrupoles = np.ctypeslib.as_array(out.quadrupoles, shape=(m, 3, 3)).copy()
+        leaf_counts = np.ctypeslib.as_array(out.leaf_counts, shape=(m,)).astype(np.intp, copy=True)
+    finally:
+        _LIB.iem_free_octree_f64(ctypes.byref(out))
+
+    adjacency = scipy_sparse.csr_matrix(
+        (edge_data, indices.astype(np.int64), indptr.astype(np.int64)),
+        shape=(m, m),
+    )
+    return OctreeGraph(
+        adjacency=adjacency,
+        cell_centers=centers,
+        half_widths=half_widths,
+        com=com,
+        monopoles=monopoles,
+        dipoles=dipoles,
+        quadrupoles=quadrupoles,
+        leaf_counts=leaf_counts,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Layer 4: Particle-based interaction and pusher wrappers (Rust core)
+# ---------------------------------------------------------------------------
+
+
+def direct_nbody_forces(
+    positions: ArrayLike,
+    charges: ArrayLike,
+    coupling: float = 1.0,
+    softening: float = 0.0,
+    num_threads: int = 0,
+) -> ParticleInteractionResult:
+    """Compute exact O(N^2) pairwise inverse-square forces [N] and potentials in Rust.
+
+    Use ``coupling = 1 / (4 * pi * eps_0)`` for Coulomb electrostatics (SI) or
+    ``coupling = -G`` for Newtonian gravitation. ``softening`` is Plummer length [m].
+    """
+    pts = _as_points_3d(positions, "positions")
+    n = pts.shape[0]
+    q_arr = _as_particle_scalar_array(charges, n, "charges")
+    forces = np.empty((n, 3), dtype=np.float64)
+    potentials = np.empty(n, dtype=np.float64)
+
+    status = _LIB.iem_direct_nbody_parallel(
+        _ptr_f64(pts),
+        _ptr_f64(q_arr),
+        n,
+        float(coupling),
+        float(softening),
+        int(num_threads),
+        _ptr_f64(forces),
+        _ptr_f64(potentials),
+    )
+    _check_status(status, "direct_nbody_forces")
+    return ParticleInteractionResult(forces=forces, potentials=potentials)
+
+
+def barnes_hut_forces(
+    positions: ArrayLike,
+    charges: ArrayLike,
+    coupling: float = 1.0,
+    theta: float = DEFAULT_BARNES_HUT_THETA,
+    softening: float = 0.0,
+    multipole_order: int = 2,
+    max_leaf_size: int = DEFAULT_OCTREE_MAX_LEAF_SIZE,
+    num_threads: int = 0,
+) -> ParticleInteractionResult:
+    """Compute O(N log N) Barnes-Hut octree forces [N] and potentials in Rust.
+
+    Internally builds the CSR octree graph (reusing ``apply_affine_3d_parallel``
+    and postorder ``graph_dfs_fn``) and performs pruned multicore DFS traversal
+    with opening criterion ``cell_size / dist < theta``. Supports signed charges
+    and ``multipole_order`` in ``{0 (monopole), 1 (+dipole), 2 (+quadrupole)}``.
+    """
+    pts = _as_points_3d(positions, "positions")
+    n = pts.shape[0]
+    q_arr = _as_particle_scalar_array(charges, n, "charges")
+    forces = np.empty((n, 3), dtype=np.float64)
+    potentials = np.empty(n, dtype=np.float64)
+
+    status = _LIB.iem_barnes_hut_parallel(
+        _ptr_f64(pts),
+        _ptr_f64(q_arr),
+        n,
+        float(coupling),
+        float(theta),
+        float(softening),
+        int(multipole_order),
+        int(max_leaf_size),
+        int(num_threads),
+        _ptr_f64(forces),
+        _ptr_f64(potentials),
+    )
+    _check_status(status, "barnes_hut_forces")
+    return ParticleInteractionResult(forces=forces, potentials=potentials)
+
+
+def short_range_forces(
+    positions: ArrayLike,
+    cutoff: float,
+    potential: str = "yukawa",
+    charges: ArrayLike | None = None,
+    coupling: float = 1.0,
+    screening_length: float = 1.0,
+    epsilon_lj: float = 1.0,
+    sigma_lj: float = 1.0,
+    softening: float = 0.0,
+    box_lengths: ArrayLike | None = None,
+    num_threads: int = 0,
+) -> ParticleInteractionResult:
+    """Compute O(N) short-range particle forces [N] and energies [J] via Rust cell list.
+
+    Reuses ``build_radius_graph_parallel`` internally in Rust. Supported
+    potentials: ``'yukawa'`` (Debye-screened Coulomb, ``coupling`` and
+    ``screening_length`` [m]), ``'lennard_jones'`` (``epsilon_lj`` [J],
+    ``sigma_lj`` [m]), and ``'soft_coulomb'`` (``coupling``). Returned
+    ``potentials`` split pair energy equally so ``sum(potentials)`` equals total
+    pair potential energy [J].
+    """
+    pot_key = potential.strip().lower()
+    if pot_key not in _POTENTIAL_CODES:
+        valid = ", ".join(sorted(_POTENTIAL_CODES))
+        raise ValueError(f"Unknown potential {potential!r}. Expected one of: {valid}.")
+    pot_code = _POTENTIAL_CODES[pot_key]
+
+    pts = _as_points_3d(positions, "positions")
+    n = pts.shape[0]
+    if charges is None:
+        q_arr = np.ones(n, dtype=np.float64)
+    else:
+        q_arr = _as_particle_scalar_array(charges, n, "charges")
+
+    if pot_key == "yukawa":
+        param1, param2 = float(coupling), float(screening_length)
+    elif pot_key == "lennard_jones":
+        param1, param2 = float(epsilon_lj), float(sigma_lj)
+    else:
+        param1, param2 = float(coupling), 1.0
+
+    if box_lengths is not None:
+        bl_arr = _as_vec3_f64(box_lengths, "box_lengths")
+        bl_ptr = _ptr_f64(bl_arr)
+    else:
+        bl_arr = None
+        bl_ptr = ctypes.cast(0, _C_DOUBLE_P)
+
+    forces = np.empty((n, 3), dtype=np.float64)
+    potentials = np.empty(n, dtype=np.float64)
+    status = _LIB.iem_short_range_forces_parallel(
+        _ptr_f64(pts),
+        _ptr_f64(q_arr),
+        n,
+        float(cutoff),
+        pot_code,
+        param1,
+        param2,
+        float(softening),
+        bl_ptr,
+        int(num_threads),
+        _ptr_f64(forces),
+        _ptr_f64(potentials),
+    )
+    _check_status(status, "short_range_forces")
+    return ParticleInteractionResult(forces=forces, potentials=potentials)
+
+
+def particle_mesh_forces(
+    positions: ArrayLike,
+    charges: ArrayLike,
+    box_min: ArrayLike,
+    box_max: ArrayLike,
+    grid_shape: tuple[int, int, int],
+    coupling: float = 1.0,
+    cg_tol: float = DEFAULT_KRYLOV_TOL,
+    cg_max_iter: int = DEFAULT_KRYLOV_MAX_ITER,
+    num_threads: int = 0,
+) -> ParticleMeshResult:
+    """Compute 3D Cloud-in-Cell Particle-Mesh (PIC) electrostatic forces in Rust.
+
+    Maps coordinates with ``apply_affine_3d_parallel``, deposits charges via CIC,
+    solves ``-nabla^2 phi = 4 pi coupling rho`` (Dirichlet ``phi = 0`` on box
+    faces) by reusing ``csr_solve_cg_parallel``, differentiates ``E = -nabla phi``,
+    and gathers particle forces ``F_i = q_i E(r_i)`` in parallel.
+    """
+    if len(grid_shape) != 3:
+        raise ValueError(f"Expected grid_shape (nx, ny, nz), got {grid_shape}.")
+    nx, ny, nz = (int(grid_shape[0]), int(grid_shape[1]), int(grid_shape[2]))
+    pts = _as_points_3d(positions, "positions")
+    n = pts.shape[0]
+    q_arr = _as_particle_scalar_array(charges, n, "charges")
+    bmin = _as_vec3_f64(box_min, "box_min")
+    bmax = _as_vec3_f64(box_max, "box_max")
+
+    forces = np.empty((n, 3), dtype=np.float64)
+    potentials = np.empty(n, dtype=np.float64)
+    cg_iters = ctypes.c_size_t(0)
+    status = _LIB.iem_particle_mesh_parallel(
+        _ptr_f64(pts),
+        _ptr_f64(q_arr),
+        n,
+        _ptr_f64(bmin),
+        _ptr_f64(bmax),
+        nx,
+        ny,
+        nz,
+        float(coupling),
+        float(cg_tol),
+        int(cg_max_iter),
+        int(num_threads),
+        _ptr_f64(forces),
+        _ptr_f64(potentials),
+        ctypes.byref(cg_iters),
+    )
+    _check_status(status, "particle_mesh_forces")
+    return ParticleMeshResult(
+        forces=forces,
+        potentials=potentials,
+        cg_iterations=int(cg_iters.value),
+    )
+
+
+def boris_push_step(
+    positions: ArrayLike,
+    velocities: ArrayLike,
+    charges: Union[float, ArrayLike],
+    masses: Union[float, ArrayLike],
+    e_field: ArrayLike,
+    b_field: ArrayLike,
+    dt: float,
+    num_threads: int = 0,
+) -> ParticleStateStep:
+    """Advance charged particles under Lorentz force ``q(E + v x B)`` via Rust Boris pusher.
+
+    Reuses ``rotation_matrix_3d`` internally in Rust for energy-conserving
+    magnetic rotation. Units: ``positions`` [m], ``velocities`` [m/s],
+    ``charges`` [C], ``masses`` [kg], ``e_field`` [V/m], ``b_field`` [T], ``dt`` [s].
+    """
+    pts = _as_points_3d(positions, "positions")
+    n = pts.shape[0]
+    vels = _as_points_3d(velocities, "velocities")
+    if vels.shape[0] != n:
+        raise ValueError(f"velocities count {vels.shape[0]} != positions count {n}.")
+    q_arr = _as_particle_scalar_array(charges, n, "charges")
+    m_arr = _as_particle_scalar_array(masses, n, "masses")
+    e_arr = _as_particle_vec3_array(e_field, n, "e_field")
+    b_arr = _as_particle_vec3_array(b_field, n, "b_field")
+
+    pos_out = np.empty((n, 3), dtype=np.float64)
+    vel_out = np.empty((n, 3), dtype=np.float64)
+    status = _LIB.iem_boris_push_parallel(
+        _ptr_f64(pts),
+        _ptr_f64(vels),
+        _ptr_f64(q_arr),
+        _ptr_f64(m_arr),
+        _ptr_f64(e_arr),
+        _ptr_f64(b_arr),
+        n,
+        float(dt),
+        int(num_threads),
+        _ptr_f64(pos_out),
+        _ptr_f64(vel_out),
+    )
+    _check_status(status, "boris_push_step")
+    return ParticleStateStep(positions=pos_out, velocities=vel_out)
+
+
+def velocity_verlet_step(
+    positions: ArrayLike,
+    velocities: ArrayLike,
+    masses: Union[float, ArrayLike],
+    dt: float,
+    force_fn: Callable[[NDArray[np.float64]], ArrayLike],
+    forces_curr: ArrayLike | None = None,
+    num_threads: int = 0,
+) -> VelocityVerletStep:
+    """Advance particles by one symplectic Velocity Verlet step in Rust.
+
+    Calls Rust ``iem_velocity_verlet_drift_parallel``, evaluates ``force_fn`` at
+    the updated positions (for example ``barnes_hut_forces`` or
+    ``short_range_forces``), and closes with ``iem_velocity_verlet_kick_parallel``.
+    Pass ``forces_curr`` from the previous step to avoid recomputing initial forces.
+    """
+    pts = _as_points_3d(positions, "positions")
+    n = pts.shape[0]
+    vels = _as_points_3d(velocities, "velocities")
+    if vels.shape[0] != n:
+        raise ValueError(f"velocities count {vels.shape[0]} != positions count {n}.")
+    m_arr = _as_particle_scalar_array(masses, n, "masses")
+
+    f_curr_raw = force_fn(pts) if forces_curr is None else forces_curr
+    f_curr = _as_points_3d(f_curr_raw, "forces_curr")
+    if f_curr.shape[0] != n:
+        raise ValueError(f"forces_curr count {f_curr.shape[0]} != positions count {n}.")
+
+    pos_next = np.empty((n, 3), dtype=np.float64)
+    half_vel = np.empty((n, 3), dtype=np.float64)
+    status = _LIB.iem_velocity_verlet_drift_parallel(
+        _ptr_f64(pts),
+        _ptr_f64(vels),
+        _ptr_f64(f_curr),
+        _ptr_f64(m_arr),
+        n,
+        float(dt),
+        int(num_threads),
+        _ptr_f64(pos_next),
+        _ptr_f64(half_vel),
+    )
+    _check_status(status, "velocity_verlet_step (drift)")
+
+    f_next = _as_points_3d(force_fn(pos_next), "forces_next")
+    if f_next.shape[0] != n:
+        raise ValueError(f"force_fn returned count {f_next.shape[0]}, expected {n}.")
+
+    vel_next = np.empty((n, 3), dtype=np.float64)
+    status = _LIB.iem_velocity_verlet_kick_parallel(
+        _ptr_f64(half_vel),
+        _ptr_f64(f_next),
+        _ptr_f64(m_arr),
+        n,
+        float(dt),
+        int(num_threads),
+        _ptr_f64(vel_next),
+    )
+    _check_status(status, "velocity_verlet_step (kick)")
+    return VelocityVerletStep(positions=pos_next, velocities=vel_next, forces=f_next)

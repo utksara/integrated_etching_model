@@ -1,23 +1,39 @@
 //! Core and HPC/multicore numerical methods for the Integrated Etching Model (IEM).
 //!
 //! This Rust library implements every numerical method specified in
-//! `iem/NUMERICAL_METHODS.md` plus multicore (`std::thread::scope`) HPC routines
-//! for sparse linear algebra and batched ODE-PDE integration, and exposes a C-ABI
-//! layer wrapped by `iem/numerical_methods.py`.
+//! `iem/NUMERICAL_METHODS.md` and `iem/NUMERICAL_METHODS_HPC.md`, organized in
+//! composable layers with internal reuse:
+//!
+//! 1. Dense & sparse linear algebra (LAPACKE SVD, dense LU inverse, eigenvalue
+//!    diagonalization; exact partial-pivoting `SparseLU`; multicore CSR SpMV,
+//!    Jacobi-preconditioned CG & BiCGSTAB) and ODE / semi-discrete ODE-PDE
+//!    integrators (Explicit/Implicit Euler, Midpoint, RK4, batched ODE-PDE).
+//! 2. Primitive matrix transformations (dense matmul, transpose, 3D Rodrigues
+//!    rotation, 4x4 affine matrices, parallel affine point transforms, pairwise
+//!    distance matrices with optional periodic boundaries).
+//! 3. Primitive graph and spatial tree algorithms on CSR graphs (BFS, iterative
+//!    DFS with preorder/postorder, connected components, Dijkstra shortest paths,
+//!    spatial cell-list radius neighbor graph, and 3D octree graph with
+//!    postorder-DFS multipole aggregation).
+//! 4. Particle-based interaction and trajectory methods built on layers 1-3
+//!    (exact Direct N-body, Barnes-Hut octree with monopole/dipole/quadrupole
+//!    expansion for signed charges, Cell-List short-range Yukawa/Lennard-Jones/
+//!    soft-Coulomb, 3D Cloud-in-Cell Particle-Mesh / PIC reusing CG Poisson
+//!    solve, Boris Lorentz pusher reusing 3D rotation, and Velocity Verlet).
 //!
 //! External native dependency: system LAPACKE (`liblapacke`, linked via
-//! `#[link(name = "lapacke")]`) for dense SVD, LU inversion, linear solves, and
-//! eigenvalue decomposition.
+//! `#[link(name = "lapacke")]`).
 //!
 //! Build command:
 //! ```bash
-//! rustc --crate-type=cdylib -O iem/numerical_methods_hpc.rs \
+//! rustc --edition=2021 --crate-type=cdylib -O iem/numerical_methods_hpc.rs \
 //!     -o iem/libnumerical_methods_hpc.so
 //! ```
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::convert::TryFrom;
+use std::f64::consts::PI;
 use std::ffi::{c_char, c_int};
 use std::ptr;
 use std::slice;
@@ -3084,6 +3100,2726 @@ pub unsafe extern "C" fn iem_fd_jacobian_parallel(
             slice::from_raw_parts_mut(jac_out, n * n).copy_from_slice(&jac);
             STATUS_OK
         }
+        Err(code) => code,
+    }
+}
+
+
+// ===========================================================================
+// LAYER 2: Primitive Matrix Transformations
+// ===========================================================================
+
+pub const DEFAULT_BARNES_HUT_THETA: f64 = 0.5;
+pub const DEFAULT_OCTREE_MAX_LEAF_SIZE: usize = 1;
+const MAX_OCTREE_DEPTH: usize = 32;
+const TRANSPOSE_TILE_SIZE: usize = 32;
+
+pub const POTENTIAL_YUKAWA: c_int = 0;
+pub const POTENTIAL_LENNARD_JONES: c_int = 1;
+pub const POTENTIAL_SOFT_COULOMB: c_int = 2;
+
+/// Dense matrix multiplication `C = A * B` (`m x k` by `k x n`), row-major, multicore.
+pub fn matmul_dense_f64(
+    a: &[f64],
+    b: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    num_threads: usize,
+    c_out: &mut [f64],
+) -> Result<(), c_int> {
+    if m == 0 || k == 0 || n == 0 || a.len() < m * k || b.len() < k * n || c_out.len() < m * n {
+        return Err(STATUS_INVALID_ARG);
+    }
+    let work = m.saturating_mul(n);
+    let threads = if work < 4096 {
+        1
+    } else {
+        resolve_thread_count(num_threads, m)
+    };
+
+    let compute_rows = |row_start: usize, out_slice: &mut [f64]| {
+        out_slice.fill(0.0);
+        let local_rows = out_slice.len() / n;
+        for lr in 0..local_rows {
+            let a_row = &a[(row_start + lr) * k..(row_start + lr + 1) * k];
+            let c_row = &mut out_slice[lr * n..(lr + 1) * n];
+            for p in 0..k {
+                let a_val = a_row[p];
+                if a_val == 0.0 {
+                    continue;
+                }
+                let b_row = &b[p * n..(p + 1) * n];
+                for j in 0..n {
+                    c_row[j] += a_val * b_row[j];
+                }
+            }
+        }
+    };
+
+    if threads == 1 {
+        compute_rows(0, &mut c_out[..m * n]);
+    } else {
+        let chunk_rows = m.div_ceil(threads);
+        thread::scope(|scope| {
+            for (chunk_idx, out_chunk) in c_out[..m * n].chunks_mut(chunk_rows * n).enumerate() {
+                let row_start = chunk_idx * chunk_rows;
+                scope.spawn(move || compute_rows(row_start, out_chunk));
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Cache-friendly tiled transpose `out = A^T` for row-major `nrows x ncols` matrix `A`.
+pub fn transpose_dense_f64(
+    a: &[f64],
+    nrows: usize,
+    ncols: usize,
+    out: &mut [f64],
+) -> Result<(), c_int> {
+    if nrows == 0 || ncols == 0 || a.len() < nrows * ncols || out.len() < nrows * ncols {
+        return Err(STATUS_INVALID_ARG);
+    }
+    let mut r0 = 0usize;
+    while r0 < nrows {
+        let r_end = (r0 + TRANSPOSE_TILE_SIZE).min(nrows);
+        let mut c0 = 0usize;
+        while c0 < ncols {
+            let c_end = (c0 + TRANSPOSE_TILE_SIZE).min(ncols);
+            for r in r0..r_end {
+                let src_row = r * ncols;
+                for c in c0..c_end {
+                    out[c * nrows + r] = a[src_row + c];
+                }
+            }
+            c0 = c_end;
+        }
+        r0 = r_end;
+    }
+    Ok(())
+}
+
+/// Build a 3x3 rotation matrix in SO(3) via Rodrigues' formula `R(u_hat, angle_rad)`.
+///
+/// `R = I + sin(theta) [u_hat]_x + (1 - cos(theta)) [u_hat]_x^2`.
+pub fn rotation_matrix_3d(axis: [f64; 3], angle_rad: f64) -> Result<[f64; 9], c_int> {
+    if !angle_rad.is_finite() || !axis.iter().all(|v| v.is_finite()) {
+        return Err(STATUS_INVALID_ARG);
+    }
+    let norm = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    if norm == 0.0 {
+        if angle_rad == 0.0 {
+            return Ok([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        }
+        return Err(STATUS_INVALID_ARG);
+    }
+
+    let ux = axis[0] / norm;
+    let uy = axis[1] / norm;
+    let uz = axis[2] / norm;
+    let c = angle_rad.cos();
+    let s = angle_rad.sin();
+    let omc = 1.0 - c;
+
+    Ok([
+        c + ux * ux * omc,
+        ux * uy * omc - uz * s,
+        ux * uz * omc + uy * s,
+        uy * ux * omc + uz * s,
+        c + uy * uy * omc,
+        uy * uz * omc - ux * s,
+        uz * ux * omc - uy * s,
+        uz * uy * omc + ux * s,
+        c + uz * uz * omc,
+    ])
+}
+
+/// Build a 4x4 homogeneous affine matrix `T = [[R * diag(scale), translation], [0, 1]]`.
+///
+/// Reuses `rotation_matrix_3d` internally.
+pub fn affine_matrix_3d(
+    scale: [f64; 3],
+    axis: [f64; 3],
+    angle_rad: f64,
+    translation: [f64; 3],
+) -> Result<[f64; 16], c_int> {
+    if !scale.iter().all(|v| v.is_finite()) || !translation.iter().all(|v| v.is_finite()) {
+        return Err(STATUS_INVALID_ARG);
+    }
+    let rot = rotation_matrix_3d(axis, angle_rad)?;
+    Ok([
+        rot[0] * scale[0],
+        rot[1] * scale[1],
+        rot[2] * scale[2],
+        translation[0],
+        rot[3] * scale[0],
+        rot[4] * scale[1],
+        rot[5] * scale[2],
+        translation[1],
+        rot[6] * scale[0],
+        rot[7] * scale[1],
+        rot[8] * scale[2],
+        translation[2],
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ])
+}
+
+/// Apply a 4x4 homogeneous affine matrix `T` to `n_points` 3D points in parallel.
+///
+/// `points` and `out_points` are row-major `(n_points, 3)` buffers.
+pub fn apply_affine_3d_parallel(
+    transform: &[f64; 16],
+    points: &[f64],
+    n_points: usize,
+    num_threads: usize,
+    out_points: &mut [f64],
+) -> Result<(), c_int> {
+    if n_points == 0 || points.len() < n_points * 3 || out_points.len() < n_points * 3 {
+        return Err(STATUS_INVALID_ARG);
+    }
+    let threads = resolve_thread_count(num_threads, n_points);
+
+    let transform_slice = |src: &[f64], dst: &mut [f64]| {
+        let count = dst.len() / 3;
+        for i in 0..count {
+            let x = src[3 * i];
+            let y = src[3 * i + 1];
+            let z = src[3 * i + 2];
+            dst[3 * i] = transform[0] * x + transform[1] * y + transform[2] * z + transform[3];
+            dst[3 * i + 1] = transform[4] * x + transform[5] * y + transform[6] * z + transform[7];
+            dst[3 * i + 2] =
+                transform[8] * x + transform[9] * y + transform[10] * z + transform[11];
+        }
+    };
+
+    if threads == 1 {
+        transform_slice(&points[..n_points * 3], &mut out_points[..n_points * 3]);
+    } else {
+        let chunk_pts = n_points.div_ceil(threads);
+        thread::scope(|scope| {
+            for (chunk_idx, out_chunk) in out_points[..n_points * 3]
+                .chunks_mut(chunk_pts * 3)
+                .enumerate()
+            {
+                let start = chunk_idx * chunk_pts;
+                let count = out_chunk.len() / 3;
+                let in_chunk = &points[start * 3..(start + count) * 3];
+                scope.spawn(move || transform_slice(in_chunk, out_chunk));
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Minimum-image displacement `delta` along one axis when periodic box length `len > 0`.
+#[inline]
+fn wrap_displacement(delta: f64, box_len: f64) -> f64 {
+    if box_len > 0.0 {
+        delta - box_len * (delta / box_len).round()
+    } else {
+        delta
+    }
+}
+
+/// Pairwise Euclidean distance matrix `D[i, j] = ||x_i - y_j||_2` (optional periodic box).
+pub fn pairwise_distances_parallel(
+    x: &[f64],
+    nx: usize,
+    y: &[f64],
+    ny: usize,
+    dim: usize,
+    box_lengths: Option<&[f64]>,
+    num_threads: usize,
+    dist_out: &mut [f64],
+) -> Result<(), c_int> {
+    if nx == 0
+        || ny == 0
+        || dim == 0
+        || x.len() < nx * dim
+        || y.len() < ny * dim
+        || dist_out.len() < nx * ny
+    {
+        return Err(STATUS_INVALID_ARG);
+    }
+    if let Some(bl) = box_lengths {
+        if bl.len() < dim || bl[..dim].iter().any(|&v| !v.is_finite() || v < 0.0) {
+            return Err(STATUS_INVALID_ARG);
+        }
+    }
+
+    let threads = resolve_thread_count(num_threads, nx);
+    let compute_rows = |row_start: usize, out_chunk: &mut [f64]| {
+        let local_nx = out_chunk.len() / ny;
+        for lr in 0..local_nx {
+            let xi = &x[(row_start + lr) * dim..(row_start + lr + 1) * dim];
+            let out_row = &mut out_chunk[lr * ny..(lr + 1) * ny];
+            for j in 0..ny {
+                let yj = &y[j * dim..(j + 1) * dim];
+                let mut sq = 0.0_f64;
+                if let Some(bl) = box_lengths {
+                    for d in 0..dim {
+                        let diff = wrap_displacement(xi[d] - yj[d], bl[d]);
+                        sq += diff * diff;
+                    }
+                } else {
+                    for d in 0..dim {
+                        let diff = xi[d] - yj[d];
+                        sq += diff * diff;
+                    }
+                }
+                out_row[j] = sq.sqrt();
+            }
+        }
+    };
+
+    if threads == 1 {
+        compute_rows(0, &mut dist_out[..nx * ny]);
+    } else {
+        let chunk_rows = nx.div_ceil(threads);
+        thread::scope(|scope| {
+            for (chunk_idx, out_chunk) in dist_out[..nx * ny]
+                .chunks_mut(chunk_rows * ny)
+                .enumerate()
+            {
+                let row_start = chunk_idx * chunk_rows;
+                scope.spawn(move || compute_rows(row_start, out_chunk));
+            }
+        });
+    }
+    Ok(())
+}
+
+// ===========================================================================
+// LAYER 3: Primitive Graph and Spatial Tree Algorithms (CSR Graph)
+// ===========================================================================
+
+#[derive(Clone, Copy, Debug)]
+struct OrderedF64(f64);
+
+impl PartialEq for OrderedF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for OrderedF64 {}
+
+impl PartialOrd for OrderedF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedF64 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+fn validate_graph_csr(
+    num_nodes: usize,
+    indptr: &[usize],
+    indices: &[usize],
+) -> Result<usize, c_int> {
+    if num_nodes == 0 || indptr.len() != num_nodes + 1 {
+        return Err(STATUS_INVALID_ARG);
+    }
+    let nnz = indptr[num_nodes];
+    if indices.len() < nnz {
+        return Err(STATUS_INVALID_ARG);
+    }
+    for u in 0..num_nodes {
+        let start = indptr[u];
+        let end = indptr[u + 1];
+        if start > end || end > nnz {
+            return Err(STATUS_INVALID_ARG);
+        }
+        for &v in &indices[start..end] {
+            if v >= num_nodes {
+                return Err(STATUS_INVALID_ARG);
+            }
+        }
+    }
+    Ok(nnz)
+}
+
+/// Breadth-First Search (BFS) on a CSR graph from `source`.
+///
+/// Returns `(visit_order, distances, parents)` where unreachable nodes have
+/// distance `-1` and parent `-1`.
+pub fn graph_bfs_fn(
+    num_nodes: usize,
+    indptr: &[usize],
+    indices: &[usize],
+    source: usize,
+) -> Result<(Vec<usize>, Vec<i64>, Vec<i64>), c_int> {
+    validate_graph_csr(num_nodes, indptr, indices)?;
+    if source >= num_nodes {
+        return Err(STATUS_INVALID_ARG);
+    }
+
+    let mut dist = vec![-1_i64; num_nodes];
+    let mut parent = vec![-1_i64; num_nodes];
+    let mut order = Vec::with_capacity(num_nodes);
+    let mut queue = VecDeque::new();
+
+    dist[source] = 0;
+    queue.push_back(source);
+
+    while let Some(u) = queue.pop_front() {
+        order.push(u);
+        let next_d = dist[u] + 1;
+        for &v in &indices[indptr[u]..indptr[u + 1]] {
+            if dist[v] == -1 {
+                dist[v] = next_d;
+                parent[v] = u as i64;
+                queue.push_back(v);
+            }
+        }
+    }
+
+    Ok((order, dist, parent))
+}
+
+/// Iterative Depth-First Search (DFS) on a CSR graph from `source`.
+///
+/// Returns `(preorder, postorder, parents)`. Directly reused by `Octree::build`
+/// for bottom-up postorder multipole aggregation.
+pub fn graph_dfs_fn(
+    num_nodes: usize,
+    indptr: &[usize],
+    indices: &[usize],
+    source: usize,
+) -> Result<(Vec<usize>, Vec<usize>, Vec<i64>), c_int> {
+    validate_graph_csr(num_nodes, indptr, indices)?;
+    if source >= num_nodes {
+        return Err(STATUS_INVALID_ARG);
+    }
+
+    let mut visited = vec![false; num_nodes];
+    let mut parent = vec![-1_i64; num_nodes];
+    let mut preorder = Vec::with_capacity(num_nodes);
+    let mut postorder = Vec::with_capacity(num_nodes);
+    // Stack holds `(node, next_edge_index)` so postorder emits after all children finish.
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(num_nodes);
+
+    visited[source] = true;
+    preorder.push(source);
+    stack.push((source, indptr[source]));
+
+    while let Some((u, edge_idx)) = stack.last_mut() {
+        let u_node = *u;
+        let end = indptr[u_node + 1];
+        if *edge_idx < end {
+            let v = indices[*edge_idx];
+            *edge_idx += 1;
+            if !visited[v] {
+                visited[v] = true;
+                parent[v] = u_node as i64;
+                preorder.push(v);
+                stack.push((v, indptr[v]));
+            }
+        } else {
+            postorder.push(u_node);
+            stack.pop();
+        }
+    }
+
+    Ok((preorder, postorder, parent))
+}
+
+/// Connected components of an undirected CSR graph (reuses `graph_bfs_fn`).
+pub fn graph_connected_components_fn(
+    num_nodes: usize,
+    indptr: &[usize],
+    indices: &[usize],
+) -> Result<(usize, Vec<usize>), c_int> {
+    validate_graph_csr(num_nodes, indptr, indices)?;
+    let mut labels = vec![usize::MAX; num_nodes];
+    let mut num_components = 0usize;
+
+    for start in 0..num_nodes {
+        if labels[start] != usize::MAX {
+            continue;
+        }
+        let (order, _, _) = graph_bfs_fn(num_nodes, indptr, indices, start)?;
+        for node in order {
+            labels[node] = num_components;
+        }
+        num_components += 1;
+    }
+
+    Ok((num_components, labels))
+}
+
+/// Single-source shortest paths on a non-negative weighted CSR graph (Dijkstra).
+pub fn graph_dijkstra_fn(
+    num_nodes: usize,
+    indptr: &[usize],
+    indices: &[usize],
+    weights: &[f64],
+    source: usize,
+) -> Result<(Vec<f64>, Vec<i64>), c_int> {
+    let nnz = validate_graph_csr(num_nodes, indptr, indices)?;
+    if source >= num_nodes || weights.len() < nnz {
+        return Err(STATUS_INVALID_ARG);
+    }
+    if weights[..nnz].iter().any(|&w| !w.is_finite() || w < 0.0) {
+        return Err(STATUS_INVALID_ARG);
+    }
+
+    let mut dist = vec![f64::INFINITY; num_nodes];
+    let mut parent = vec![-1_i64; num_nodes];
+    let mut heap: BinaryHeap<Reverse<(OrderedF64, usize)>> = BinaryHeap::new();
+
+    dist[source] = 0.0;
+    heap.push(Reverse((OrderedF64(0.0), source)));
+
+    while let Some(Reverse((OrderedF64(d), u))) = heap.pop() {
+        if d > dist[u] {
+            continue;
+        }
+        for idx in indptr[u]..indptr[u + 1] {
+            let v = indices[idx];
+            let cand = d + weights[idx];
+            if cand < dist[v] {
+                dist[v] = cand;
+                parent[v] = u as i64;
+                heap.push(Reverse((OrderedF64(cand), v)));
+            }
+        }
+    }
+
+    Ok((dist, parent))
+}
+
+/// Build an exact 3D radius neighbor graph (`0 < r_ij <= cutoff`) via spatial cell hashing.
+///
+/// Reuses `affine_matrix_3d` and `apply_affine_3d_parallel` to map particle positions
+/// into cell coordinates, then searches the 27 neighboring cells in parallel.
+pub fn build_radius_graph_parallel(
+    positions: &[f64],
+    n_particles: usize,
+    cutoff: f64,
+    box_lengths: Option<[f64; 3]>,
+    num_threads: usize,
+) -> Result<CsrMatrix, c_int> {
+    if n_particles == 0
+        || positions.len() < n_particles * 3
+        || !cutoff.is_finite()
+        || cutoff <= 0.0
+    {
+        return Err(STATUS_INVALID_ARG);
+    }
+    if let Some(bl) = box_lengths {
+        if bl.iter().any(|&v| !v.is_finite() || v < 0.0) {
+            return Err(STATUS_INVALID_ARG);
+        }
+    }
+
+    // Prepare coordinates and spatial cell mapping via affine transformation.
+    let mut wrapped_pos = positions[..n_particles * 3].to_vec();
+    let mut min_c = [f64::INFINITY; 3];
+    let mut periodic_cells = [0_i64; 3];
+    let mut inv_cell_width = [1.0 / cutoff; 3];
+
+    if let Some(bl) = box_lengths {
+        for d in 0..3 {
+            if bl[d] > 0.0 {
+                let n_cells = ((bl[d] / cutoff).floor() as i64).max(1);
+                periodic_cells[d] = n_cells;
+                inv_cell_width[d] = (n_cells as f64) / bl[d];
+                min_c[d] = 0.0;
+                for i in 0..n_particles {
+                    wrapped_pos[3 * i + d] = wrapped_pos[3 * i + d].rem_euclid(bl[d]);
+                }
+            }
+        }
+    }
+
+    for i in 0..n_particles {
+        for d in 0..3 {
+            if periodic_cells[d] == 0 {
+                min_c[d] = min_c[d].min(wrapped_pos[3 * i + d]);
+            }
+        }
+    }
+
+    let translation = [
+        -min_c[0] * inv_cell_width[0],
+        -min_c[1] * inv_cell_width[1],
+        -min_c[2] * inv_cell_width[2],
+    ];
+    let cell_transform = affine_matrix_3d(inv_cell_width, [0.0, 0.0, 1.0], 0.0, translation)?;
+    let mut scaled_coords = vec![0.0_f64; n_particles * 3];
+    apply_affine_3d_parallel(
+        &cell_transform,
+        &wrapped_pos,
+        n_particles,
+        num_threads,
+        &mut scaled_coords,
+    )?;
+
+    // Assign particles to 3D cell keys.
+    let mut cell_keys = vec![(0_i64, 0_i64, 0_i64); n_particles];
+    let mut cell_map: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+    for i in 0..n_particles {
+        let mut c = [0_i64; 3];
+        for d in 0..3 {
+            let idx = scaled_coords[3 * i + d].floor() as i64;
+            c[d] = if periodic_cells[d] > 0 {
+                idx.rem_euclid(periodic_cells[d])
+            } else {
+                idx
+            };
+        }
+        let key = (c[0], c[1], c[2]);
+        cell_keys[i] = key;
+        cell_map.entry(key).or_default().push(i);
+    }
+
+    let cutoff_sq = cutoff * cutoff;
+    let bl_arr = box_lengths.unwrap_or([0.0, 0.0, 0.0]);
+
+    let unique_offsets = |axis_cells: i64| -> Vec<i64> {
+        if axis_cells == 1 {
+            vec![0]
+        } else if axis_cells == 2 {
+            vec![0, 1]
+        } else {
+            vec![-1, 0, 1]
+        }
+    };
+    let dx_opts = unique_offsets(periodic_cells[0]);
+    let dy_opts = unique_offsets(periodic_cells[1]);
+    let dz_opts = unique_offsets(periodic_cells[2]);
+
+    let find_neighbors_for_range = |start: usize, end: usize| -> Vec<Vec<(usize, f64)>> {
+        let mut rows = Vec::with_capacity(end - start);
+        for i in start..end {
+            let (cx, cy, cz) = cell_keys[i];
+            let xi = wrapped_pos[3 * i];
+            let yi = wrapped_pos[3 * i + 1];
+            let zi = wrapped_pos[3 * i + 2];
+            let mut neighbors = Vec::new();
+
+            for &dx in &dx_opts {
+                let nx = if periodic_cells[0] > 0 {
+                    (cx + dx).rem_euclid(periodic_cells[0])
+                } else {
+                    cx + dx
+                };
+                for &dy in &dy_opts {
+                    let ny = if periodic_cells[1] > 0 {
+                        (cy + dy).rem_euclid(periodic_cells[1])
+                    } else {
+                        cy + dy
+                    };
+                    for &dz in &dz_opts {
+                        let nz = if periodic_cells[2] > 0 {
+                            (cz + dz).rem_euclid(periodic_cells[2])
+                        } else {
+                            cz + dz
+                        };
+                        if let Some(bucket) = cell_map.get(&(nx, ny, nz)) {
+                            for &j in bucket {
+                                if j == i {
+                                    continue;
+                                }
+                                let rx = wrap_displacement(xi - wrapped_pos[3 * j], bl_arr[0]);
+                                let ry = wrap_displacement(yi - wrapped_pos[3 * j + 1], bl_arr[1]);
+                                let rz = wrap_displacement(zi - wrapped_pos[3 * j + 2], bl_arr[2]);
+                                let r2 = rx * rx + ry * ry + rz * rz;
+                                if r2 <= cutoff_sq && r2 > 0.0 {
+                                    neighbors.push((j, r2.sqrt()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            neighbors.sort_unstable_by_key(|&(j, _)| j);
+            rows.push(neighbors);
+        }
+        rows
+    };
+
+    let threads = resolve_thread_count(num_threads, n_particles);
+    let row_chunks: Vec<Vec<Vec<(usize, f64)>>> = if threads == 1 {
+        vec![find_neighbors_for_range(0, n_particles)]
+    } else {
+        let chunk = n_particles.div_ceil(threads);
+        let mut out = Vec::with_capacity(threads);
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let mut start = 0usize;
+            while start < n_particles {
+                let end = (start + chunk).min(n_particles);
+                handles.push(scope.spawn(move || find_neighbors_for_range(start, end)));
+                start = end;
+            }
+            for h in handles {
+                out.push(h.join().unwrap_or_default());
+            }
+        });
+        out
+    };
+
+    let mut indptr = Vec::with_capacity(n_particles + 1);
+    let mut indices = Vec::new();
+    let mut data = Vec::new();
+    indptr.push(0);
+    for chunk in row_chunks {
+        for row in chunk {
+            for (j, dist) in row {
+                indices.push(j);
+                data.push(dist);
+            }
+            indptr.push(indices.len());
+        }
+    }
+
+    Ok(CsrMatrix {
+        nrows: n_particles,
+        ncols: n_particles,
+        indptr,
+        indices,
+        data,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 3D Octree Graph with Postorder-DFS Multipole Aggregation
+// ---------------------------------------------------------------------------
+
+/// 3D Octree stored explicitly as a rooted CSR tree graph (`parent -> children`)
+/// together with per-node geometry and multipole expansions `(M, p, Q)`.
+pub struct Octree {
+    pub num_nodes: usize,
+    /// CSR child adjacency (`parent -> children`), traversed by `graph_dfs_fn`.
+    pub child_indptr: Vec<usize>,
+    pub child_indices: Vec<usize>,
+    /// Geometric cell centers `(num_nodes, 3)` and half-widths `(num_nodes,)`.
+    pub cell_centers: Vec<[f64; 3]>,
+    pub half_widths: Vec<f64>,
+    /// Leaf particle storage (CSR-like slice into `leaf_particles` per node).
+    pub leaf_indptr: Vec<usize>,
+    pub leaf_particles: Vec<usize>,
+    /// Multipole expansion center (absolute-charge-weighted COM inside the cell).
+    pub com: Vec<[f64; 3]>,
+    pub abs_weight: Vec<f64>,
+    /// Monopole `M = sum(q_j)`, dipole `p = sum(q_j d_j)`, traceless quadrupole `Q` (3x3).
+    pub monopole: Vec<f64>,
+    pub dipole: Vec<[f64; 3]>,
+    pub quadrupole: Vec<[f64; 9]>,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct OctreeOut {
+    pub num_nodes: usize,
+    pub num_edges: usize,
+    pub child_indptr: *mut usize,
+    pub child_indices: *mut usize,
+    pub cell_centers: *mut f64,
+    pub half_widths: *mut f64,
+    pub com: *mut f64,
+    pub monopoles: *mut f64,
+    pub dipoles: *mut f64,
+    pub quadrupoles: *mut f64,
+    pub leaf_counts: *mut usize,
+}
+
+impl Octree {
+    /// Construct a 3D Octree over `n` particles and aggregate multipoles via `graph_dfs_fn`.
+    pub fn build(
+        positions: &[f64],
+        charges: &[f64],
+        n: usize,
+        max_leaf_size: usize,
+        num_threads: usize,
+    ) -> Result<Self, c_int> {
+        if n == 0 || max_leaf_size == 0 || positions.len() < n * 3 || charges.len() < n {
+            return Err(STATUS_INVALID_ARG);
+        }
+
+        // Compute bounding cube and map into normalized [0, 1]^3 via affine transform.
+        let mut min_c = [f64::INFINITY; 3];
+        let mut max_c = [f64::NEG_INFINITY; 3];
+        for i in 0..n {
+            for d in 0..3 {
+                let v = positions[3 * i + d];
+                if !v.is_finite() {
+                    return Err(STATUS_INVALID_ARG);
+                }
+                min_c[d] = min_c[d].min(v);
+                max_c[d] = max_c[d].max(v);
+            }
+            if !charges[i].is_finite() {
+                return Err(STATUS_INVALID_ARG);
+            }
+        }
+
+        let root_center = [
+            0.5 * (min_c[0] + max_c[0]),
+            0.5 * (min_c[1] + max_c[1]),
+            0.5 * (min_c[2] + max_c[2]),
+        ];
+        let span = (max_c[0] - min_c[0])
+            .max(max_c[1] - min_c[1])
+            .max(max_c[2] - min_c[2])
+            .max(1e-12);
+        let root_half = 0.5 * span * (1.0 + 1e-6);
+        let box_width = 2.0 * root_half;
+        let inv_width = 1.0 / box_width;
+        let box_origin = [
+            root_center[0] - root_half,
+            root_center[1] - root_half,
+            root_center[2] - root_half,
+        ];
+
+        // Reuse affine_matrix_3d + apply_affine_3d_parallel to verify/normalize coordinates.
+        let norm_transform = affine_matrix_3d(
+            [inv_width, inv_width, inv_width],
+            [0.0, 0.0, 1.0],
+            0.0,
+            [
+                -box_origin[0] * inv_width,
+                -box_origin[1] * inv_width,
+                -box_origin[2] * inv_width,
+            ],
+        )?;
+        let mut norm_pos = vec![0.0_f64; n * 3];
+        apply_affine_3d_parallel(&norm_transform, positions, n, num_threads, &mut norm_pos)?;
+
+        // Top-down iterative subdivision building node geometry & adjacency lists.
+        let mut cell_centers: Vec<[f64; 3]> = vec![root_center];
+        let mut half_widths: Vec<f64> = vec![root_half];
+        let mut children_lists: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut node_leaves: Vec<Vec<usize>> = vec![Vec::new()];
+
+        // Work stack: `(node_id, depth, norm_center, norm_half, particle_indices)`.
+        let all_ids: Vec<usize> = (0..n).collect();
+        let mut work_stack: Vec<(usize, usize, [f64; 3], f64, Vec<usize>)> =
+            vec![(0, 0, [0.5, 0.5, 0.5], 0.5, all_ids)];
+
+        while let Some((node_id, depth, n_center, n_half, p_ids)) = work_stack.pop() {
+            if p_ids.len() <= max_leaf_size || depth >= MAX_OCTREE_DEPTH {
+                node_leaves[node_id] = p_ids;
+                continue;
+            }
+
+            let mut octants: [Vec<usize>; 8] = Default::default();
+            for &pid in &p_ids {
+                let mut oct = 0usize;
+                if norm_pos[3 * pid] >= n_center[0] {
+                    oct |= 1;
+                }
+                if norm_pos[3 * pid + 1] >= n_center[1] {
+                    oct |= 2;
+                }
+                if norm_pos[3 * pid + 2] >= n_center[2] {
+                    oct |= 4;
+                }
+                octants[oct].push(pid);
+            }
+
+            let child_norm_half = 0.5 * n_half;
+            let child_world_half = 0.5 * half_widths[node_id];
+            let parent_world_center = cell_centers[node_id];
+
+            for (oct, bucket) in octants.into_iter().enumerate() {
+                if bucket.is_empty() {
+                    continue;
+                }
+                let sx = if (oct & 1) != 0 { 1.0 } else { -1.0 };
+                let sy = if (oct & 2) != 0 { 1.0 } else { -1.0 };
+                let sz = if (oct & 4) != 0 { 1.0 } else { -1.0 };
+
+                let child_id = cell_centers.len();
+                cell_centers.push([
+                    parent_world_center[0] + sx * child_world_half,
+                    parent_world_center[1] + sy * child_world_half,
+                    parent_world_center[2] + sz * child_world_half,
+                ]);
+                half_widths.push(child_world_half);
+                children_lists.push(Vec::new());
+                node_leaves.push(Vec::new());
+                children_lists[node_id].push(child_id);
+
+                work_stack.push((
+                    child_id,
+                    depth + 1,
+                    [
+                        n_center[0] + sx * child_norm_half,
+                        n_center[1] + sy * child_norm_half,
+                        n_center[2] + sz * child_norm_half,
+                    ],
+                    child_norm_half,
+                    bucket,
+                ));
+            }
+        }
+
+        // Flatten tree edges & leaf particle indices into CSR arrays.
+        let num_nodes = cell_centers.len();
+        let mut child_indptr = Vec::with_capacity(num_nodes + 1);
+        let mut child_indices = Vec::new();
+        child_indptr.push(0);
+        for children in &children_lists {
+            child_indices.extend_from_slice(children);
+            child_indptr.push(child_indices.len());
+        }
+
+        let mut leaf_indptr = Vec::with_capacity(num_nodes + 1);
+        let mut leaf_particles = Vec::with_capacity(n);
+        leaf_indptr.push(0);
+        for leaf in &node_leaves {
+            leaf_particles.extend_from_slice(leaf);
+            leaf_indptr.push(leaf_particles.len());
+        }
+
+        // Reuse primitive `graph_dfs_fn` to get exact bottom-up postorder traversal!
+        let (_, postorder, _) = graph_dfs_fn(num_nodes, &child_indptr, &child_indices, 0)?;
+
+        let mut com = vec![[0.0; 3]; num_nodes];
+        let mut abs_weight = vec![0.0_f64; num_nodes];
+        let mut monopole = vec![0.0_f64; num_nodes];
+        let mut dipole = vec![[0.0; 3]; num_nodes];
+        let mut quadrupole = vec![[0.0; 9]; num_nodes];
+
+        for node in postorder {
+            let c_start = child_indptr[node];
+            let c_end = child_indptr[node + 1];
+
+            if c_start == c_end {
+                // Leaf node: compute moments directly from contained particles.
+                let l_start = leaf_indptr[node];
+                let l_end = leaf_indptr[node + 1];
+                let mut aw = 0.0_f64;
+                let mut weighted_pos = [0.0_f64; 3];
+                for &pid in &leaf_particles[l_start..l_end] {
+                    let w = charges[pid].abs();
+                    aw += w;
+                    weighted_pos[0] += w * positions[3 * pid];
+                    weighted_pos[1] += w * positions[3 * pid + 1];
+                    weighted_pos[2] += w * positions[3 * pid + 2];
+                }
+                let center = if aw > 0.0 {
+                    [
+                        weighted_pos[0] / aw,
+                        weighted_pos[1] / aw,
+                        weighted_pos[2] / aw,
+                    ]
+                } else {
+                    cell_centers[node]
+                };
+                abs_weight[node] = aw;
+                com[node] = center;
+
+                let mut m_val = 0.0_f64;
+                let mut p_vec = [0.0_f64; 3];
+                let mut q_mat = [0.0_f64; 9];
+                for &pid in &leaf_particles[l_start..l_end] {
+                    let q = charges[pid];
+                    let dx = positions[3 * pid] - center[0];
+                    let dy = positions[3 * pid + 1] - center[1];
+                    let dz = positions[3 * pid + 2] - center[2];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    m_val += q;
+                    p_vec[0] += q * dx;
+                    p_vec[1] += q * dy;
+                    p_vec[2] += q * dz;
+
+                    let d_arr = [dx, dy, dz];
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            let delta_ab = if a == b { d2 } else { 0.0 };
+                            q_mat[3 * a + b] += q * (3.0 * d_arr[a] * d_arr[b] - delta_ab);
+                        }
+                    }
+                }
+                monopole[node] = m_val;
+                dipole[node] = p_vec;
+                quadrupole[node] = q_mat;
+            } else {
+                // Internal node: aggregate children via exact parallel-axis shift theorem.
+                let mut aw = 0.0_f64;
+                let mut weighted_pos = [0.0_f64; 3];
+                for &child in &child_indices[c_start..c_end] {
+                    let cw = abs_weight[child];
+                    aw += cw;
+                    weighted_pos[0] += cw * com[child][0];
+                    weighted_pos[1] += cw * com[child][1];
+                    weighted_pos[2] += cw * com[child][2];
+                }
+                let center = if aw > 0.0 {
+                    [
+                        weighted_pos[0] / aw,
+                        weighted_pos[1] / aw,
+                        weighted_pos[2] / aw,
+                    ]
+                } else {
+                    cell_centers[node]
+                };
+                abs_weight[node] = aw;
+                com[node] = center;
+
+                let mut m_val = 0.0_f64;
+                let mut p_vec = [0.0_f64; 3];
+                let mut q_mat = [0.0_f64; 9];
+                for &child in &child_indices[c_start..c_end] {
+                    let mc = monopole[child];
+                    let pc = dipole[child];
+                    let qc = quadrupole[child];
+                    let a_vec = [
+                        com[child][0] - center[0],
+                        com[child][1] - center[1],
+                        com[child][2] - center[2],
+                    ];
+                    let a2 = a_vec[0] * a_vec[0] + a_vec[1] * a_vec[1] + a_vec[2] * a_vec[2];
+                    let pc_dot_a = pc[0] * a_vec[0] + pc[1] * a_vec[1] + pc[2] * a_vec[2];
+
+                    m_val += mc;
+                    p_vec[0] += pc[0] + mc * a_vec[0];
+                    p_vec[1] += pc[1] + mc * a_vec[1];
+                    p_vec[2] += pc[2] + mc * a_vec[2];
+
+                    for row in 0..3 {
+                        for col in 0..3 {
+                            let diag_a2 = if row == col { a2 } else { 0.0 };
+                            let diag_pa = if row == col { pc_dot_a } else { 0.0 };
+                            q_mat[3 * row + col] += qc[3 * row + col]
+                                + 3.0 * (pc[row] * a_vec[col] + a_vec[row] * pc[col])
+                                - 2.0 * diag_pa
+                                + mc * (3.0 * a_vec[row] * a_vec[col] - diag_a2);
+                        }
+                    }
+                }
+                monopole[node] = m_val;
+                dipole[node] = p_vec;
+                quadrupole[node] = q_mat;
+            }
+        }
+
+        Ok(Self {
+            num_nodes,
+            child_indptr,
+            child_indices,
+            cell_centers,
+            half_widths,
+            leaf_indptr,
+            leaf_particles,
+            com,
+            abs_weight,
+            monopole,
+            dipole,
+            quadrupole,
+        })
+    }
+}
+
+// ===========================================================================
+// LAYER 4: Particle-Based Interaction and Trajectory Methods
+// ===========================================================================
+
+/// Direct O(N^2) pairwise inverse-square force and potential evaluation (parallel).
+///
+/// Computes `F_i = coupling * q_i * sum_{j != i} q_j (r_i - r_j) / (|r_i - r_j|^2 + eps^2)^(3/2)`
+/// and `phi_i = coupling * sum_{j != i} q_j / sqrt(|r_i - r_j|^2 + eps^2)`.
+pub fn direct_nbody_parallel(
+    positions: &[f64],
+    charges: &[f64],
+    n: usize,
+    coupling: f64,
+    softening: f64,
+    num_threads: usize,
+    forces_out: &mut [f64],
+    potentials_out: &mut [f64],
+) -> Result<(), c_int> {
+    if n == 0
+        || positions.len() < n * 3
+        || charges.len() < n
+        || forces_out.len() < n * 3
+        || potentials_out.len() < n
+        || !coupling.is_finite()
+        || !softening.is_finite()
+        || softening < 0.0
+    {
+        return Err(STATUS_INVALID_ARG);
+    }
+
+    let eps2 = softening * softening;
+    let threads = resolve_thread_count(num_threads, n);
+
+    let compute_chunk = |start: usize, f_chunk: &mut [f64], p_chunk: &mut [f64]| {
+        let count = p_chunk.len();
+        for local_i in 0..count {
+            let i = start + local_i;
+            let xi = positions[3 * i];
+            let yi = positions[3 * i + 1];
+            let zi = positions[3 * i + 2];
+            let qi = charges[i];
+            let mut ex = 0.0_f64;
+            let mut ey = 0.0_f64;
+            let mut ez = 0.0_f64;
+            let mut phi = 0.0_f64;
+
+            for j in 0..n {
+                if j == i {
+                    continue;
+                }
+                let rx = xi - positions[3 * j];
+                let ry = yi - positions[3 * j + 1];
+                let rz = zi - positions[3 * j + 2];
+                let r2 = rx * rx + ry * ry + rz * rz + eps2;
+                if r2 == 0.0 {
+                    continue;
+                }
+                let inv_r = 1.0 / r2.sqrt();
+                let inv_r3 = inv_r / r2;
+                let qj = charges[j];
+                phi += qj * inv_r;
+                let fac = qj * inv_r3;
+                ex += fac * rx;
+                ey += fac * ry;
+                ez += fac * rz;
+            }
+            p_chunk[local_i] = coupling * phi;
+            let scale = coupling * qi;
+            f_chunk[3 * local_i] = scale * ex;
+            f_chunk[3 * local_i + 1] = scale * ey;
+            f_chunk[3 * local_i + 2] = scale * ez;
+        }
+    };
+
+    if threads == 1 {
+        compute_chunk(0, &mut forces_out[..n * 3], &mut potentials_out[..n]);
+    } else {
+        let chunk_n = n.div_ceil(threads);
+        thread::scope(|scope| {
+            let mut f_rest = &mut forces_out[..n * 3];
+            let mut p_rest = &mut potentials_out[..n];
+            let mut start = 0usize;
+            while !p_rest.is_empty() {
+                let take = chunk_n.min(p_rest.len());
+                let (f_chunk, f_next) = f_rest.split_at_mut(take * 3);
+                let (p_chunk, p_next) = p_rest.split_at_mut(take);
+                f_rest = f_next;
+                p_rest = p_next;
+                let chunk_start = start;
+                start += take;
+                scope.spawn(move || compute_chunk(chunk_start, f_chunk, p_chunk));
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Barnes-Hut O(N log N) octree force and potential evaluation (parallel).
+///
+/// Reuses `Octree::build` (affine transform + `graph_dfs_fn` postorder multipoles)
+/// and performs pruned iterative DFS on the CSR octree graph per particle.
+/// Supports `multipole_order` in `{0 (monopole), 1 (+dipole), 2 (+quadrupole)}`.
+#[allow(clippy::too_many_arguments)]
+pub fn barnes_hut_parallel(
+    positions: &[f64],
+    charges: &[f64],
+    n: usize,
+    coupling: f64,
+    theta: f64,
+    softening: f64,
+    multipole_order: c_int,
+    max_leaf_size: usize,
+    num_threads: usize,
+    forces_out: &mut [f64],
+    potentials_out: &mut [f64],
+) -> Result<(), c_int> {
+    if n == 0
+        || positions.len() < n * 3
+        || charges.len() < n
+        || forces_out.len() < n * 3
+        || potentials_out.len() < n
+        || !coupling.is_finite()
+        || !theta.is_finite()
+        || theta < 0.0
+        || !softening.is_finite()
+        || softening < 0.0
+        || !(0..=2).contains(&multipole_order)
+        || max_leaf_size == 0
+    {
+        return Err(STATUS_INVALID_ARG);
+    }
+
+    let tree = Octree::build(positions, charges, n, max_leaf_size, num_threads)?;
+    let eps2 = softening * softening;
+    let threads = resolve_thread_count(num_threads, n);
+
+    let eval_chunk = |start: usize, f_chunk: &mut [f64], p_chunk: &mut [f64]| {
+        let tree_ref = &tree;
+        let count = p_chunk.len();
+        let mut stack: Vec<usize> = Vec::with_capacity(64);
+
+        for local_i in 0..count {
+            let i = start + local_i;
+            let xi = positions[3 * i];
+            let yi = positions[3 * i + 1];
+            let zi = positions[3 * i + 2];
+            let qi = charges[i];
+            let mut ex = 0.0_f64;
+            let mut ey = 0.0_f64;
+            let mut ez = 0.0_f64;
+            let mut phi = 0.0_f64;
+
+            stack.clear();
+            stack.push(0);
+
+            while let Some(node) = stack.pop() {
+                let c_start = tree_ref.child_indptr[node];
+                let c_end = tree_ref.child_indptr[node + 1];
+
+                if c_start == c_end {
+                    // Leaf node: exact direct sum over leaf particles (skipping self).
+                    let l_start = tree_ref.leaf_indptr[node];
+                    let l_end = tree_ref.leaf_indptr[node + 1];
+                    for &j in &tree_ref.leaf_particles[l_start..l_end] {
+                        if j == i {
+                            continue;
+                        }
+                        let rx = xi - positions[3 * j];
+                        let ry = yi - positions[3 * j + 1];
+                        let rz = zi - positions[3 * j + 2];
+                        let r2 = rx * rx + ry * ry + rz * rz + eps2;
+                        if r2 == 0.0 {
+                            continue;
+                        }
+                        let inv_r = 1.0 / r2.sqrt();
+                        let inv_r3 = inv_r / r2;
+                        let qj = charges[j];
+                        phi += qj * inv_r;
+                        let fac = qj * inv_r3;
+                        ex += fac * rx;
+                        ey += fac * ry;
+                        ez += fac * rz;
+                    }
+                    continue;
+                }
+
+                // Internal node: check Barnes-Hut opening criterion s / d < theta.
+                let cc = tree_ref.cell_centers[node];
+                let hw = tree_ref.half_widths[node];
+                let inside_cell = (xi - cc[0]).abs() <= hw
+                    && (yi - cc[1]).abs() <= hw
+                    && (zi - cc[2]).abs() <= hw;
+
+                let com = tree_ref.com[node];
+                let rx = xi - com[0];
+                let ry = yi - com[1];
+                let rz = zi - com[2];
+                let dist_sq = rx * rx + ry * ry + rz * rz;
+                let dist = dist_sq.sqrt();
+                let cell_size = 2.0 * hw;
+
+                if !inside_cell && dist > 0.0 && cell_size < theta * dist {
+                    let r2 = dist_sq + eps2;
+                    let inv_r = 1.0 / r2.sqrt();
+                    let inv_r2 = 1.0 / r2;
+                    let inv_r3 = inv_r * inv_r2;
+
+                    // Order 0: monopole
+                    let m = tree_ref.monopole[node];
+                    phi += m * inv_r;
+                    let m_fac = m * inv_r3;
+                    ex += m_fac * rx;
+                    ey += m_fac * ry;
+                    ez += m_fac * rz;
+
+                    // Order >= 1: dipole
+                    if multipole_order >= 1 {
+                        let p = tree_ref.dipole[node];
+                        let p_dot_r = p[0] * rx + p[1] * ry + p[2] * rz;
+                        let inv_r5 = inv_r3 * inv_r2;
+                        phi += p_dot_r * inv_r3;
+                        let dip_fac = 3.0 * p_dot_r * inv_r5;
+                        ex += dip_fac * rx - p[0] * inv_r3;
+                        ey += dip_fac * ry - p[1] * inv_r3;
+                        ez += dip_fac * rz - p[2] * inv_r3;
+
+                        // Order >= 2: traceless quadrupole
+                        if multipole_order >= 2 {
+                            let q = tree_ref.quadrupole[node];
+                            let qrx = q[0] * rx + q[1] * ry + q[2] * rz;
+                            let qry = q[3] * rx + q[4] * ry + q[5] * rz;
+                            let qrz = q[6] * rx + q[7] * ry + q[8] * rz;
+                            let r_q_r = rx * qrx + ry * qry + rz * qrz;
+                            let inv_r7 = inv_r5 * inv_r2;
+                            phi += 0.5 * r_q_r * inv_r5;
+                            let quad_fac = 2.5 * r_q_r * inv_r7;
+                            ex += quad_fac * rx - qrx * inv_r5;
+                            ey += quad_fac * ry - qry * inv_r5;
+                            ez += quad_fac * rz - qrz * inv_r5;
+                        }
+                    }
+                } else {
+                    for &child in &tree_ref.child_indices[c_start..c_end] {
+                        stack.push(child);
+                    }
+                }
+            }
+
+            p_chunk[local_i] = coupling * phi;
+            let scale = coupling * qi;
+            f_chunk[3 * local_i] = scale * ex;
+            f_chunk[3 * local_i + 1] = scale * ey;
+            f_chunk[3 * local_i + 2] = scale * ez;
+        }
+    };
+
+    if threads == 1 {
+        eval_chunk(0, &mut forces_out[..n * 3], &mut potentials_out[..n]);
+    } else {
+        let chunk_n = n.div_ceil(threads);
+        thread::scope(|scope| {
+            let mut f_rest = &mut forces_out[..n * 3];
+            let mut p_rest = &mut potentials_out[..n];
+            let mut start = 0usize;
+            while !p_rest.is_empty() {
+                let take = chunk_n.min(p_rest.len());
+                let (f_chunk, f_next) = f_rest.split_at_mut(take * 3);
+                let (p_chunk, p_next) = p_rest.split_at_mut(take);
+                f_rest = f_next;
+                p_rest = p_next;
+                let chunk_start = start;
+                start += take;
+                scope.spawn(move || eval_chunk(chunk_start, f_chunk, p_chunk));
+            }
+        });
+    }
+
+    Ok(())
+}
+
+/// Short-range O(N) particle forces via cell-list radius neighbor graph (parallel).
+///
+/// Reuses `build_radius_graph_parallel` (which reuses `apply_affine_3d_parallel`).
+/// Supports Yukawa (screened Coulomb), Lennard-Jones, and cutoff soft-Coulomb.
+#[allow(clippy::too_many_arguments)]
+pub fn short_range_forces_parallel(
+    positions: &[f64],
+    charges: &[f64],
+    n: usize,
+    cutoff: f64,
+    potential_kind: c_int,
+    param1: f64,
+    param2: f64,
+    softening: f64,
+    box_lengths: Option<[f64; 3]>,
+    num_threads: usize,
+    forces_out: &mut [f64],
+    potentials_out: &mut [f64],
+) -> Result<(), c_int> {
+    if n == 0
+        || positions.len() < n * 3
+        || charges.len() < n
+        || forces_out.len() < n * 3
+        || potentials_out.len() < n
+        || !cutoff.is_finite()
+        || cutoff <= 0.0
+        || !param1.is_finite()
+        || !param2.is_finite()
+        || !softening.is_finite()
+        || softening < 0.0
+    {
+        return Err(STATUS_INVALID_ARG);
+    }
+    match potential_kind {
+        POTENTIAL_YUKAWA => {
+            if param2 <= 0.0 {
+                return Err(STATUS_INVALID_ARG);
+            }
+        }
+        POTENTIAL_LENNARD_JONES => {
+            if param2 <= 0.0 {
+                return Err(STATUS_INVALID_ARG);
+            }
+        }
+        POTENTIAL_SOFT_COULOMB => {}
+        _ => return Err(STATUS_INVALID_ARG),
+    }
+
+    let graph = build_radius_graph_parallel(positions, n, cutoff, box_lengths, num_threads)?;
+    let eps2 = softening * softening;
+    let bl = box_lengths.unwrap_or([0.0, 0.0, 0.0]);
+    let threads = resolve_thread_count(num_threads, n);
+
+    let eval_chunk = |start: usize, f_chunk: &mut [f64], u_chunk: &mut [f64]| {
+        let g = &graph;
+        let count = u_chunk.len();
+        for local_i in 0..count {
+            let i = start + local_i;
+            let xi = positions[3 * i];
+            let yi = positions[3 * i + 1];
+            let zi = positions[3 * i + 2];
+            let qi = charges[i];
+            let mut fx = 0.0_f64;
+            let mut fy = 0.0_f64;
+            let mut fz = 0.0_f64;
+            let mut u_half = 0.0_f64;
+
+            for idx in g.indptr[i]..g.indptr[i + 1] {
+                let j = g.indices[idx];
+                let rx = wrap_displacement(xi - positions[3 * j], bl[0]);
+                let ry = wrap_displacement(yi - positions[3 * j + 1], bl[1]);
+                let rz = wrap_displacement(zi - positions[3 * j + 2], bl[2]);
+                let r2 = rx * rx + ry * ry + rz * rz + eps2;
+                if r2 == 0.0 {
+                    continue;
+                }
+                let r = r2.sqrt();
+
+                match potential_kind {
+                    POTENTIAL_YUKAWA => {
+                        let inv_lambda = 1.0 / param2;
+                        let exp_term = (-r * inv_lambda).exp();
+                        let qq_k = param1 * qi * charges[j];
+                        let v_ij = qq_k * exp_term / r;
+                        let f_over_r = qq_k * exp_term * (1.0 + r * inv_lambda) / (r2 * r);
+                        u_half += 0.5 * v_ij;
+                        fx += f_over_r * rx;
+                        fy += f_over_r * ry;
+                        fz += f_over_r * rz;
+                    }
+                    POTENTIAL_LENNARD_JONES => {
+                        let eps_lj = param1;
+                        let sig2 = param2 * param2;
+                        let sr2 = sig2 / r2;
+                        let sr6 = sr2 * sr2 * sr2;
+                        let sr12 = sr6 * sr6;
+                        let v_ij = 4.0 * eps_lj * (sr12 - sr6);
+                        let f_over_r = 24.0 * eps_lj * (2.0 * sr12 - sr6) / r2;
+                        u_half += 0.5 * v_ij;
+                        fx += f_over_r * rx;
+                        fy += f_over_r * ry;
+                        fz += f_over_r * rz;
+                    }
+                    POTENTIAL_SOFT_COULOMB => {
+                        let qq_k = param1 * qi * charges[j];
+                        let v_ij = qq_k / r;
+                        let f_over_r = qq_k / (r2 * r);
+                        u_half += 0.5 * v_ij;
+                        fx += f_over_r * rx;
+                        fy += f_over_r * ry;
+                        fz += f_over_r * rz;
+                    }
+                    _ => {}
+                }
+            }
+
+            u_chunk[local_i] = u_half;
+            f_chunk[3 * local_i] = fx;
+            f_chunk[3 * local_i + 1] = fy;
+            f_chunk[3 * local_i + 2] = fz;
+        }
+    };
+
+    if threads == 1 {
+        eval_chunk(0, &mut forces_out[..n * 3], &mut potentials_out[..n]);
+    } else {
+        let chunk_n = n.div_ceil(threads);
+        thread::scope(|scope| {
+            let mut f_rest = &mut forces_out[..n * 3];
+            let mut u_rest = &mut potentials_out[..n];
+            let mut start = 0usize;
+            while !u_rest.is_empty() {
+                let take = chunk_n.min(u_rest.len());
+                let (f_chunk, f_next) = f_rest.split_at_mut(take * 3);
+                let (u_chunk, u_next) = u_rest.split_at_mut(take);
+                f_rest = f_next;
+                u_rest = u_next;
+                let chunk_start = start;
+                start += take;
+                scope.spawn(move || eval_chunk(chunk_start, f_chunk, u_chunk));
+            }
+        });
+    }
+
+    Ok(())
+}
+
+/// 3D Cloud-in-Cell (CIC) Particle-Mesh / Particle-in-Cell electrostatic solver.
+///
+/// Pipeline reusing internal primitives:
+/// 1. `affine_matrix_3d` + `apply_affine_3d_parallel` maps world positions to grid coordinates.
+/// 2. CIC trilinear charge deposition onto `(nx, ny, nz)` mesh.
+/// 3. 7-point 3D discrete Poisson solve `-nabla^2 phi = 4 pi k rho` (Dirichlet `phi = 0` on
+///    boundary) via `csr_solve_cg_parallel`.
+/// 4. Central-difference electric field `E = -nabla phi` on the mesh.
+/// 5. Parallel CIC trilinear interpolation back to particle forces `F_i = q_i E(r_i)` and `phi_i`.
+#[allow(clippy::too_many_arguments)]
+pub fn particle_mesh_parallel(
+    positions: &[f64],
+    charges: &[f64],
+    n: usize,
+    box_min: [f64; 3],
+    box_max: [f64; 3],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    coupling: f64,
+    cg_tol: f64,
+    cg_max_iter: usize,
+    num_threads: usize,
+    forces_out: &mut [f64],
+    potentials_out: &mut [f64],
+) -> Result<usize, c_int> {
+    if n == 0
+        || nx < 3
+        || ny < 3
+        || nz < 3
+        || positions.len() < n * 3
+        || charges.len() < n
+        || forces_out.len() < n * 3
+        || potentials_out.len() < n
+        || !coupling.is_finite()
+        || !cg_tol.is_finite()
+        || cg_tol <= 0.0
+        || cg_max_iter == 0
+    {
+        return Err(STATUS_INVALID_ARG);
+    }
+    for d in 0..3 {
+        if !box_min[d].is_finite() || !box_max[d].is_finite() || box_max[d] <= box_min[d] {
+            return Err(STATUS_INVALID_ARG);
+        }
+    }
+
+    let hx = (box_max[0] - box_min[0]) / ((nx - 1) as f64);
+    let hy = (box_max[1] - box_min[1]) / ((ny - 1) as f64);
+    let hz = (box_max[2] - box_min[2]) / ((nz - 1) as f64);
+    let inv_hx = 1.0 / hx;
+    let inv_hy = 1.0 / hy;
+    let inv_hz = 1.0 / hz;
+    let cell_vol = hx * hy * hz;
+
+    // 1. Map particle positions into grid coordinates [0, N_d - 1] via affine transform.
+    let world_to_grid = affine_matrix_3d(
+        [inv_hx, inv_hy, inv_hz],
+        [0.0, 0.0, 1.0],
+        0.0,
+        [-box_min[0] * inv_hx, -box_min[1] * inv_hy, -box_min[2] * inv_hz],
+    )?;
+    let mut grid_pos = vec![0.0_f64; n * 3];
+    apply_affine_3d_parallel(&world_to_grid, positions, n, num_threads, &mut grid_pos)?;
+
+    // 2. CIC trilinear charge deposition -> charge density rho on full (nx, ny, nz) grid.
+    let grid_idx = |ix: usize, iy: usize, iz: usize| -> usize { (ix * ny + iy) * nz + iz };
+    let total_grid = nx * ny * nz;
+    let mut rho = vec![0.0_f64; total_grid];
+    let max_gx = (nx - 1) as f64 - 1e-12;
+    let max_gy = (ny - 1) as f64 - 1e-12;
+    let max_gz = (nz - 1) as f64 - 1e-12;
+
+    for i in 0..n {
+        let gx = grid_pos[3 * i].clamp(0.0, max_gx);
+        let gy = grid_pos[3 * i + 1].clamp(0.0, max_gy);
+        let gz = grid_pos[3 * i + 2].clamp(0.0, max_gz);
+        let ix = (gx.floor() as usize).min(nx - 2);
+        let iy = (gy.floor() as usize).min(ny - 2);
+        let iz = (gz.floor() as usize).min(nz - 2);
+        let fx = gx - ix as f64;
+        let fy = gy - iy as f64;
+        let fz = gz - iz as f64;
+        let q_density = charges[i] / cell_vol;
+
+        let wx = [1.0 - fx, fx];
+        let wy = [1.0 - fy, fy];
+        let wz = [1.0 - fz, fz];
+        for ox in 0..2 {
+            for oy in 0..2 {
+                let wxy = q_density * wx[ox] * wy[oy];
+                for oz in 0..2 {
+                    rho[grid_idx(ix + ox, iy + oy, iz + oz)] += wxy * wz[oz];
+                }
+            }
+        }
+    }
+
+    // 3. Assemble 7-point 3D SPD negative Laplacian on interior nodes & solve via CG.
+    let inx = nx - 2;
+    let iny = ny - 2;
+    let inz = nz - 2;
+    let n_int = inx * iny * inz;
+    let inv_hx2 = inv_hx * inv_hx;
+    let inv_hy2 = inv_hy * inv_hy;
+    let inv_hz2 = inv_hz * inv_hz;
+    let diag_val = 2.0 * (inv_hx2 + inv_hy2 + inv_hz2);
+    let rhs_scale = 4.0 * PI * coupling;
+
+    let int_idx = |i: usize, j: usize, k: usize| -> usize { (i * iny + j) * inz + k };
+
+    let mut indptr = Vec::with_capacity(n_int + 1);
+    let mut indices = Vec::with_capacity(n_int * 7);
+    let mut data = Vec::with_capacity(n_int * 7);
+    let mut rhs = vec![0.0_f64; n_int];
+    indptr.push(0);
+
+    for i in 0..inx {
+        for j in 0..iny {
+            for k in 0..inz {
+                let row = int_idx(i, j, k);
+                rhs[row] = rhs_scale * rho[grid_idx(i + 1, j + 1, k + 1)];
+
+                if i > 0 {
+                    indices.push(int_idx(i - 1, j, k));
+                    data.push(-inv_hx2);
+                }
+                if j > 0 {
+                    indices.push(int_idx(i, j - 1, k));
+                    data.push(-inv_hy2);
+                }
+                if k > 0 {
+                    indices.push(int_idx(i, j, k - 1));
+                    data.push(-inv_hz2);
+                }
+                indices.push(row);
+                data.push(diag_val);
+                if k + 1 < inz {
+                    indices.push(int_idx(i, j, k + 1));
+                    data.push(-inv_hz2);
+                }
+                if j + 1 < iny {
+                    indices.push(int_idx(i, j + 1, k));
+                    data.push(-inv_hy2);
+                }
+                if i + 1 < inx {
+                    indices.push(int_idx(i + 1, j, k));
+                    data.push(-inv_hx2);
+                }
+                indptr.push(indices.len());
+            }
+        }
+    }
+
+    let laplacian = CsrMatrix {
+        nrows: n_int,
+        ncols: n_int,
+        indptr,
+        indices,
+        data,
+    };
+    let mut phi_int = vec![0.0_f64; n_int];
+    let cg_iters = csr_solve_cg_parallel(
+        laplacian.as_view(),
+        &rhs,
+        &mut phi_int,
+        cg_tol,
+        cg_max_iter,
+        num_threads,
+    )?;
+
+    let mut phi_grid = vec![0.0_f64; total_grid];
+    for i in 0..inx {
+        for j in 0..iny {
+            for k in 0..inz {
+                phi_grid[grid_idx(i + 1, j + 1, k + 1)] = phi_int[int_idx(i, j, k)];
+            }
+        }
+    }
+
+    // 4. Compute grid electric field E = -nabla phi via central (interior) / one-sided (boundary) FD.
+    let mut ex_grid = vec![0.0_f64; total_grid];
+    let mut ey_grid = vec![0.0_f64; total_grid];
+    let mut ez_grid = vec![0.0_f64; total_grid];
+
+    for ix in 0..nx {
+        for iy in 0..ny {
+            for iz in 0..nz {
+                let idx = grid_idx(ix, iy, iz);
+                ex_grid[idx] = if ix == 0 {
+                    -(phi_grid[grid_idx(1, iy, iz)] - phi_grid[idx]) * inv_hx
+                } else if ix == nx - 1 {
+                    -(phi_grid[idx] - phi_grid[grid_idx(nx - 2, iy, iz)]) * inv_hx
+                } else {
+                    -0.5 * (phi_grid[grid_idx(ix + 1, iy, iz)] - phi_grid[grid_idx(ix - 1, iy, iz)])
+                        * inv_hx
+                };
+                ey_grid[idx] = if iy == 0 {
+                    -(phi_grid[grid_idx(ix, 1, iz)] - phi_grid[idx]) * inv_hy
+                } else if iy == ny - 1 {
+                    -(phi_grid[idx] - phi_grid[grid_idx(ix, ny - 2, iz)]) * inv_hy
+                } else {
+                    -0.5 * (phi_grid[grid_idx(ix, iy + 1, iz)] - phi_grid[grid_idx(ix, iy - 1, iz)])
+                        * inv_hy
+                };
+                ez_grid[idx] = if iz == 0 {
+                    -(phi_grid[grid_idx(ix, iy, 1)] - phi_grid[idx]) * inv_hz
+                } else if iz == nz - 1 {
+                    -(phi_grid[idx] - phi_grid[grid_idx(ix, iy, nz - 2)]) * inv_hz
+                } else {
+                    -0.5 * (phi_grid[grid_idx(ix, iy, iz + 1)] - phi_grid[grid_idx(ix, iy, iz - 1)])
+                        * inv_hz
+                };
+            }
+        }
+    }
+
+    // 5. CIC trilinear interpolation back to particle positions in parallel.
+    let threads = resolve_thread_count(num_threads, n);
+    let gather_chunk = |start: usize, f_chunk: &mut [f64], p_chunk: &mut [f64]| {
+        let count = p_chunk.len();
+        for local_i in 0..count {
+            let i = start + local_i;
+            let gx = grid_pos[3 * i].clamp(0.0, max_gx);
+            let gy = grid_pos[3 * i + 1].clamp(0.0, max_gy);
+            let gz = grid_pos[3 * i + 2].clamp(0.0, max_gz);
+            let ix = (gx.floor() as usize).min(nx - 2);
+            let iy = (gy.floor() as usize).min(ny - 2);
+            let iz = (gz.floor() as usize).min(nz - 2);
+            let fx = gx - ix as f64;
+            let fy = gy - iy as f64;
+            let fz = gz - iz as f64;
+
+            let wx = [1.0 - fx, fx];
+            let wy = [1.0 - fy, fy];
+            let wz = [1.0 - fz, fz];
+
+            let mut ex = 0.0_f64;
+            let mut ey = 0.0_f64;
+            let mut ez = 0.0_f64;
+            let mut phi = 0.0_f64;
+            for ox in 0..2 {
+                for oy in 0..2 {
+                    let wxy = wx[ox] * wy[oy];
+                    for oz in 0..2 {
+                        let w = wxy * wz[oz];
+                        let g_id = grid_idx(ix + ox, iy + oy, iz + oz);
+                        ex += w * ex_grid[g_id];
+                        ey += w * ey_grid[g_id];
+                        ez += w * ez_grid[g_id];
+                        phi += w * phi_grid[g_id];
+                    }
+                }
+            }
+            let qi = charges[i];
+            p_chunk[local_i] = phi;
+            f_chunk[3 * local_i] = qi * ex;
+            f_chunk[3 * local_i + 1] = qi * ey;
+            f_chunk[3 * local_i + 2] = qi * ez;
+        }
+    };
+
+    if threads == 1 {
+        gather_chunk(0, &mut forces_out[..n * 3], &mut potentials_out[..n]);
+    } else {
+        let chunk_n = n.div_ceil(threads);
+        thread::scope(|scope| {
+            let mut f_rest = &mut forces_out[..n * 3];
+            let mut p_rest = &mut potentials_out[..n];
+            let mut start = 0usize;
+            while !p_rest.is_empty() {
+                let take = chunk_n.min(p_rest.len());
+                let (f_chunk, f_next) = f_rest.split_at_mut(take * 3);
+                let (p_chunk, p_next) = p_rest.split_at_mut(take);
+                f_rest = f_next;
+                p_rest = p_next;
+                let chunk_start = start;
+                start += take;
+                scope.spawn(move || gather_chunk(chunk_start, f_chunk, p_chunk));
+            }
+        });
+    }
+
+    Ok(cg_iters)
+}
+
+/// Boris electromagnetic Lorentz particle pusher `m dv/dt = q (E + v x B)` (parallel).
+///
+/// Reuses `rotation_matrix_3d` (Rodrigues SO(3)) with exact Boris angle
+/// `theta = -2 * atan(q * |B| * dt / (2 m))` so magnetic rotation conserves kinetic energy.
+#[allow(clippy::too_many_arguments)]
+pub fn boris_push_parallel(
+    positions: &[f64],
+    velocities: &[f64],
+    charges: &[f64],
+    masses: &[f64],
+    e_field: &[f64],
+    b_field: &[f64],
+    n: usize,
+    dt: f64,
+    num_threads: usize,
+    pos_out: &mut [f64],
+    vel_out: &mut [f64],
+) -> Result<(), c_int> {
+    if n == 0
+        || !dt.is_finite()
+        || positions.len() < n * 3
+        || velocities.len() < n * 3
+        || charges.len() < n
+        || masses.len() < n
+        || e_field.len() < n * 3
+        || b_field.len() < n * 3
+        || pos_out.len() < n * 3
+        || vel_out.len() < n * 3
+    {
+        return Err(STATUS_INVALID_ARG);
+    }
+    if masses[..n].iter().any(|&m| !m.is_finite() || m <= 0.0) {
+        return Err(STATUS_INVALID_ARG);
+    }
+
+    let threads = resolve_thread_count(num_threads, n);
+
+    let push_chunk = |start: usize, p_chunk: &mut [f64], v_chunk: &mut [f64]| {
+        let count = p_chunk.len() / 3;
+        for local_i in 0..count {
+            let i = start + local_i;
+            let q_over_m_half_dt = 0.5 * dt * charges[i] / masses[i];
+
+            let ex = e_field[3 * i];
+            let ey = e_field[3 * i + 1];
+            let ez = e_field[3 * i + 2];
+
+            // 1. First half electric kick: v^- = v + (q dt / 2m) E
+            let vmx = velocities[3 * i] + q_over_m_half_dt * ex;
+            let vmy = velocities[3 * i + 1] + q_over_m_half_dt * ey;
+            let vmz = velocities[3 * i + 2] + q_over_m_half_dt * ez;
+
+            // 2. Magnetic rotation via Rodrigues `rotation_matrix_3d`
+            let bx = b_field[3 * i];
+            let by = b_field[3 * i + 1];
+            let bz = b_field[3 * i + 2];
+            let b_mag = (bx * bx + by * by + bz * bz).sqrt();
+
+            let (vpx, vpy, vpz) = if b_mag > 0.0 && q_over_m_half_dt != 0.0 {
+                let angle = -2.0 * (q_over_m_half_dt * b_mag).atan();
+                // b_mag > 0 and finite angle guarantees Ok
+                let rot = rotation_matrix_3d([bx, by, bz], angle)
+                    .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+                (
+                    rot[0] * vmx + rot[1] * vmy + rot[2] * vmz,
+                    rot[3] * vmx + rot[4] * vmy + rot[5] * vmz,
+                    rot[6] * vmx + rot[7] * vmy + rot[8] * vmz,
+                )
+            } else {
+                (vmx, vmy, vmz)
+            };
+
+            // 3. Second half electric kick & position drift
+            let vx_new = vpx + q_over_m_half_dt * ex;
+            let vy_new = vpy + q_over_m_half_dt * ey;
+            let vz_new = vpz + q_over_m_half_dt * ez;
+
+            v_chunk[3 * local_i] = vx_new;
+            v_chunk[3 * local_i + 1] = vy_new;
+            v_chunk[3 * local_i + 2] = vz_new;
+
+            p_chunk[3 * local_i] = positions[3 * i] + dt * vx_new;
+            p_chunk[3 * local_i + 1] = positions[3 * i + 1] + dt * vy_new;
+            p_chunk[3 * local_i + 2] = positions[3 * i + 2] + dt * vz_new;
+        }
+    };
+
+    if threads == 1 {
+        push_chunk(0, &mut pos_out[..n * 3], &mut vel_out[..n * 3]);
+    } else {
+        let chunk_n = n.div_ceil(threads);
+        thread::scope(|scope| {
+            let mut p_rest = &mut pos_out[..n * 3];
+            let mut v_rest = &mut vel_out[..n * 3];
+            let mut start = 0usize;
+            while !p_rest.is_empty() {
+                let take = chunk_n.min(p_rest.len() / 3);
+                let (p_chunk, p_next) = p_rest.split_at_mut(take * 3);
+                let (v_chunk, v_next) = v_rest.split_at_mut(take * 3);
+                p_rest = p_next;
+                v_rest = v_next;
+                let chunk_start = start;
+                start += take;
+                scope.spawn(move || push_chunk(chunk_start, p_chunk, v_chunk));
+            }
+        });
+    }
+
+    Ok(())
+}
+
+/// Velocity Verlet Stage 1 (half-kick + drift) in parallel across `n` particles.
+#[allow(clippy::too_many_arguments)]
+pub fn velocity_verlet_drift_parallel(
+    positions: &[f64],
+    velocities: &[f64],
+    forces: &[f64],
+    masses: &[f64],
+    n: usize,
+    dt: f64,
+    num_threads: usize,
+    pos_out: &mut [f64],
+    half_vel_out: &mut [f64],
+) -> Result<(), c_int> {
+    if n == 0
+        || !dt.is_finite()
+        || positions.len() < n * 3
+        || velocities.len() < n * 3
+        || forces.len() < n * 3
+        || masses.len() < n
+        || pos_out.len() < n * 3
+        || half_vel_out.len() < n * 3
+    {
+        return Err(STATUS_INVALID_ARG);
+    }
+    if masses[..n].iter().any(|&m| !m.is_finite() || m <= 0.0) {
+        return Err(STATUS_INVALID_ARG);
+    }
+
+    let half_dt = 0.5 * dt;
+    let threads = resolve_thread_count(num_threads, n);
+
+    let step_chunk = |start: usize, p_chunk: &mut [f64], hv_chunk: &mut [f64]| {
+        let count = p_chunk.len() / 3;
+        for local_i in 0..count {
+            let i = start + local_i;
+            let inv_m = 1.0 / masses[i];
+            for d in 0..3 {
+                let hv = velocities[3 * i + d] + half_dt * forces[3 * i + d] * inv_m;
+                hv_chunk[3 * local_i + d] = hv;
+                p_chunk[3 * local_i + d] = positions[3 * i + d] + dt * hv;
+            }
+        }
+    };
+
+    if threads == 1 {
+        step_chunk(0, &mut pos_out[..n * 3], &mut half_vel_out[..n * 3]);
+    } else {
+        let chunk_n = n.div_ceil(threads);
+        thread::scope(|scope| {
+            let mut p_rest = &mut pos_out[..n * 3];
+            let mut hv_rest = &mut half_vel_out[..n * 3];
+            let mut start = 0usize;
+            while !p_rest.is_empty() {
+                let take = chunk_n.min(p_rest.len() / 3);
+                let (p_chunk, p_next) = p_rest.split_at_mut(take * 3);
+                let (hv_chunk, hv_next) = hv_rest.split_at_mut(take * 3);
+                p_rest = p_next;
+                hv_rest = hv_next;
+                let chunk_start = start;
+                start += take;
+                scope.spawn(move || step_chunk(chunk_start, p_chunk, hv_chunk));
+            }
+        });
+    }
+
+    Ok(())
+}
+
+/// Velocity Verlet Stage 2 (closing half-kick) in parallel across `n` particles.
+pub fn velocity_verlet_kick_parallel(
+    half_velocities: &[f64],
+    forces_next: &[f64],
+    masses: &[f64],
+    n: usize,
+    dt: f64,
+    num_threads: usize,
+    vel_out: &mut [f64],
+) -> Result<(), c_int> {
+    if n == 0
+        || !dt.is_finite()
+        || half_velocities.len() < n * 3
+        || forces_next.len() < n * 3
+        || masses.len() < n
+        || vel_out.len() < n * 3
+    {
+        return Err(STATUS_INVALID_ARG);
+    }
+    if masses[..n].iter().any(|&m| !m.is_finite() || m <= 0.0) {
+        return Err(STATUS_INVALID_ARG);
+    }
+
+    let half_dt = 0.5 * dt;
+    let threads = resolve_thread_count(num_threads, n);
+
+    let step_chunk = |start: usize, v_chunk: &mut [f64]| {
+        let count = v_chunk.len() / 3;
+        for local_i in 0..count {
+            let i = start + local_i;
+            let inv_m = 1.0 / masses[i];
+            for d in 0..3 {
+                v_chunk[3 * local_i + d] =
+                    half_velocities[3 * i + d] + half_dt * forces_next[3 * i + d] * inv_m;
+            }
+        }
+    };
+
+    if threads == 1 {
+        step_chunk(0, &mut vel_out[..n * 3]);
+    } else {
+        let chunk_n = n.div_ceil(threads);
+        thread::scope(|scope| {
+            for (chunk_idx, v_chunk) in vel_out[..n * 3].chunks_mut(chunk_n * 3).enumerate() {
+                let chunk_start = chunk_idx * chunk_n;
+                scope.spawn(move || step_chunk(chunk_start, v_chunk));
+            }
+        });
+    }
+
+    Ok(())
+}
+
+// ===========================================================================
+// C-ABI EXPORTS FOR LAYERS 2, 3, AND 4
+// ===========================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_matmul_dense_f64(
+    a: *const f64,
+    b: *const f64,
+    m: usize,
+    k: usize,
+    n: usize,
+    num_threads: usize,
+    c_out: *mut f64,
+) -> c_int {
+    if a.is_null() || b.is_null() || c_out.is_null() || m == 0 || k == 0 || n == 0 {
+        return STATUS_INVALID_ARG;
+    }
+    match matmul_dense_f64(
+        slice::from_raw_parts(a, m * k),
+        slice::from_raw_parts(b, k * n),
+        m,
+        k,
+        n,
+        num_threads,
+        slice::from_raw_parts_mut(c_out, m * n),
+    ) {
+        Ok(()) => STATUS_OK,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_transpose_dense_f64(
+    a: *const f64,
+    nrows: usize,
+    ncols: usize,
+    out: *mut f64,
+) -> c_int {
+    if a.is_null() || out.is_null() || nrows == 0 || ncols == 0 {
+        return STATUS_INVALID_ARG;
+    }
+    match transpose_dense_f64(
+        slice::from_raw_parts(a, nrows * ncols),
+        nrows,
+        ncols,
+        slice::from_raw_parts_mut(out, nrows * ncols),
+    ) {
+        Ok(()) => STATUS_OK,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_rotation_matrix_3d(
+    axis: *const f64,
+    angle_rad: f64,
+    rot_out: *mut f64,
+) -> c_int {
+    if axis.is_null() || rot_out.is_null() {
+        return STATUS_INVALID_ARG;
+    }
+    let ax = slice::from_raw_parts(axis, 3);
+    match rotation_matrix_3d([ax[0], ax[1], ax[2]], angle_rad) {
+        Ok(rot) => {
+            slice::from_raw_parts_mut(rot_out, 9).copy_from_slice(&rot);
+            STATUS_OK
+        }
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_affine_matrix_3d(
+    scale: *const f64,
+    axis: *const f64,
+    angle_rad: f64,
+    translation: *const f64,
+    mat_out: *mut f64,
+) -> c_int {
+    if scale.is_null() || axis.is_null() || translation.is_null() || mat_out.is_null() {
+        return STATUS_INVALID_ARG;
+    }
+    let sc = slice::from_raw_parts(scale, 3);
+    let ax = slice::from_raw_parts(axis, 3);
+    let tr = slice::from_raw_parts(translation, 3);
+    match affine_matrix_3d(
+        [sc[0], sc[1], sc[2]],
+        [ax[0], ax[1], ax[2]],
+        angle_rad,
+        [tr[0], tr[1], tr[2]],
+    ) {
+        Ok(mat) => {
+            slice::from_raw_parts_mut(mat_out, 16).copy_from_slice(&mat);
+            STATUS_OK
+        }
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_apply_affine_3d_parallel(
+    transform_4x4: *const f64,
+    points: *const f64,
+    n_points: usize,
+    num_threads: usize,
+    out_points: *mut f64,
+) -> c_int {
+    if transform_4x4.is_null() || points.is_null() || out_points.is_null() || n_points == 0 {
+        return STATUS_INVALID_ARG;
+    }
+    let t_slice = slice::from_raw_parts(transform_4x4, 16);
+    let mut t_arr = [0.0_f64; 16];
+    t_arr.copy_from_slice(t_slice);
+    match apply_affine_3d_parallel(
+        &t_arr,
+        slice::from_raw_parts(points, n_points * 3),
+        n_points,
+        num_threads,
+        slice::from_raw_parts_mut(out_points, n_points * 3),
+    ) {
+        Ok(()) => STATUS_OK,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_pairwise_distances_parallel(
+    x: *const f64,
+    nx: usize,
+    y: *const f64,
+    ny: usize,
+    dim: usize,
+    box_lengths: *const f64,
+    num_threads: usize,
+    dist_out: *mut f64,
+) -> c_int {
+    if x.is_null() || y.is_null() || dist_out.is_null() || nx == 0 || ny == 0 || dim == 0 {
+        return STATUS_INVALID_ARG;
+    }
+    let bl_opt = if box_lengths.is_null() {
+        None
+    } else {
+        Some(slice::from_raw_parts(box_lengths, dim))
+    };
+    match pairwise_distances_parallel(
+        slice::from_raw_parts(x, nx * dim),
+        nx,
+        slice::from_raw_parts(y, ny * dim),
+        ny,
+        dim,
+        bl_opt,
+        num_threads,
+        slice::from_raw_parts_mut(dist_out, nx * ny),
+    ) {
+        Ok(()) => STATUS_OK,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_graph_bfs(
+    num_nodes: usize,
+    indptr: *const usize,
+    indices: *const usize,
+    nnz: usize,
+    source: usize,
+    order_out: *mut usize,
+    order_len_out: *mut usize,
+    dist_out: *mut i64,
+    parent_out: *mut i64,
+) -> c_int {
+    if indptr.is_null()
+        || order_out.is_null()
+        || order_len_out.is_null()
+        || dist_out.is_null()
+        || parent_out.is_null()
+        || num_nodes == 0
+        || (nnz > 0 && indices.is_null())
+    {
+        return STATUS_INVALID_ARG;
+    }
+    let idx_slice = if nnz == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(indices, nnz)
+    };
+    match graph_bfs_fn(
+        num_nodes,
+        slice::from_raw_parts(indptr, num_nodes + 1),
+        idx_slice,
+        source,
+    ) {
+        Ok((order, dist, parent)) => {
+            *order_len_out = order.len();
+            slice::from_raw_parts_mut(order_out, order.len()).copy_from_slice(&order);
+            slice::from_raw_parts_mut(dist_out, num_nodes).copy_from_slice(&dist);
+            slice::from_raw_parts_mut(parent_out, num_nodes).copy_from_slice(&parent);
+            STATUS_OK
+        }
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_graph_dfs(
+    num_nodes: usize,
+    indptr: *const usize,
+    indices: *const usize,
+    nnz: usize,
+    source: usize,
+    preorder_out: *mut usize,
+    postorder_out: *mut usize,
+    visit_len_out: *mut usize,
+    parent_out: *mut i64,
+) -> c_int {
+    if indptr.is_null()
+        || preorder_out.is_null()
+        || postorder_out.is_null()
+        || visit_len_out.is_null()
+        || parent_out.is_null()
+        || num_nodes == 0
+        || (nnz > 0 && indices.is_null())
+    {
+        return STATUS_INVALID_ARG;
+    }
+    let idx_slice = if nnz == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(indices, nnz)
+    };
+    match graph_dfs_fn(
+        num_nodes,
+        slice::from_raw_parts(indptr, num_nodes + 1),
+        idx_slice,
+        source,
+    ) {
+        Ok((preorder, postorder, parent)) => {
+            let len = preorder.len();
+            *visit_len_out = len;
+            slice::from_raw_parts_mut(preorder_out, len).copy_from_slice(&preorder);
+            slice::from_raw_parts_mut(postorder_out, len).copy_from_slice(&postorder);
+            slice::from_raw_parts_mut(parent_out, num_nodes).copy_from_slice(&parent);
+            STATUS_OK
+        }
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_graph_connected_components(
+    num_nodes: usize,
+    indptr: *const usize,
+    indices: *const usize,
+    nnz: usize,
+    labels_out: *mut usize,
+    num_components_out: *mut usize,
+) -> c_int {
+    if indptr.is_null()
+        || labels_out.is_null()
+        || num_components_out.is_null()
+        || num_nodes == 0
+        || (nnz > 0 && indices.is_null())
+    {
+        return STATUS_INVALID_ARG;
+    }
+    let idx_slice = if nnz == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(indices, nnz)
+    };
+    match graph_connected_components_fn(
+        num_nodes,
+        slice::from_raw_parts(indptr, num_nodes + 1),
+        idx_slice,
+    ) {
+        Ok((count, labels)) => {
+            *num_components_out = count;
+            slice::from_raw_parts_mut(labels_out, num_nodes).copy_from_slice(&labels);
+            STATUS_OK
+        }
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_graph_dijkstra(
+    num_nodes: usize,
+    indptr: *const usize,
+    indices: *const usize,
+    weights: *const f64,
+    nnz: usize,
+    source: usize,
+    dist_out: *mut f64,
+    parent_out: *mut i64,
+) -> c_int {
+    if indptr.is_null()
+        || dist_out.is_null()
+        || parent_out.is_null()
+        || num_nodes == 0
+        || (nnz > 0 && (indices.is_null() || weights.is_null()))
+    {
+        return STATUS_INVALID_ARG;
+    }
+    let idx_slice = if nnz == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(indices, nnz)
+    };
+    let w_slice = if nnz == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(weights, nnz)
+    };
+    match graph_dijkstra_fn(
+        num_nodes,
+        slice::from_raw_parts(indptr, num_nodes + 1),
+        idx_slice,
+        w_slice,
+        source,
+    ) {
+        Ok((dist, parent)) => {
+            slice::from_raw_parts_mut(dist_out, num_nodes).copy_from_slice(&dist);
+            slice::from_raw_parts_mut(parent_out, num_nodes).copy_from_slice(&parent);
+            STATUS_OK
+        }
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_build_radius_graph_parallel(
+    positions: *const f64,
+    n_particles: usize,
+    cutoff: f64,
+    box_lengths: *const f64,
+    num_threads: usize,
+    out_graph: *mut CsrMatrixOut,
+) -> c_int {
+    if positions.is_null() || out_graph.is_null() || n_particles == 0 {
+        return STATUS_INVALID_ARG;
+    }
+    let bl_opt = if box_lengths.is_null() {
+        None
+    } else {
+        let s = slice::from_raw_parts(box_lengths, 3);
+        Some([s[0], s[1], s[2]])
+    };
+    match build_radius_graph_parallel(
+        slice::from_raw_parts(positions, n_particles * 3),
+        n_particles,
+        cutoff,
+        bl_opt,
+        num_threads,
+    ) {
+        Ok(csr) => {
+            csr_matrix_into_out(csr, &mut *out_graph);
+            STATUS_OK
+        }
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_build_octree_f64(
+    positions: *const f64,
+    charges: *const f64,
+    n_particles: usize,
+    max_leaf_size: usize,
+    num_threads: usize,
+    out: *mut OctreeOut,
+) -> c_int {
+    if positions.is_null() || charges.is_null() || out.is_null() || n_particles == 0 {
+        return STATUS_INVALID_ARG;
+    }
+    let tree = match Octree::build(
+        slice::from_raw_parts(positions, n_particles * 3),
+        slice::from_raw_parts(charges, n_particles),
+        n_particles,
+        max_leaf_size,
+        num_threads,
+    ) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
+
+    let num_nodes = tree.num_nodes;
+    let num_edges = tree.child_indices.len();
+    let mut flat_centers = Vec::with_capacity(num_nodes * 3);
+    let mut flat_com = Vec::with_capacity(num_nodes * 3);
+    let mut flat_dipoles = Vec::with_capacity(num_nodes * 3);
+    let mut flat_quads = Vec::with_capacity(num_nodes * 9);
+    let mut leaf_counts = Vec::with_capacity(num_nodes);
+
+    for i in 0..num_nodes {
+        flat_centers.extend_from_slice(&tree.cell_centers[i]);
+        flat_com.extend_from_slice(&tree.com[i]);
+        flat_dipoles.extend_from_slice(&tree.dipole[i]);
+        flat_quads.extend_from_slice(&tree.quadrupole[i]);
+        leaf_counts.push(tree.leaf_indptr[i + 1] - tree.leaf_indptr[i]);
+    }
+
+    let target = &mut *out;
+    target.num_nodes = num_nodes;
+    target.num_edges = num_edges;
+    target.child_indptr = Box::into_raw(tree.child_indptr.into_boxed_slice()) as *mut usize;
+    target.child_indices = Box::into_raw(tree.child_indices.into_boxed_slice()) as *mut usize;
+    target.cell_centers = Box::into_raw(flat_centers.into_boxed_slice()) as *mut f64;
+    target.half_widths = Box::into_raw(tree.half_widths.into_boxed_slice()) as *mut f64;
+    target.com = Box::into_raw(flat_com.into_boxed_slice()) as *mut f64;
+    target.monopoles = Box::into_raw(tree.monopole.into_boxed_slice()) as *mut f64;
+    target.dipoles = Box::into_raw(flat_dipoles.into_boxed_slice()) as *mut f64;
+    target.quadrupoles = Box::into_raw(flat_quads.into_boxed_slice()) as *mut f64;
+    target.leaf_counts = Box::into_raw(leaf_counts.into_boxed_slice()) as *mut usize;
+    STATUS_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_free_octree_f64(out: *mut OctreeOut) {
+    if out.is_null() {
+        return;
+    }
+    let t = &mut *out;
+    let m = t.num_nodes;
+    let e = t.num_edges;
+    if !t.child_indptr.is_null() {
+        let _ = Box::from_raw(ptr::slice_from_raw_parts_mut(t.child_indptr, m + 1));
+        t.child_indptr = ptr::null_mut();
+    }
+    if !t.child_indices.is_null() {
+        let _ = Box::from_raw(ptr::slice_from_raw_parts_mut(t.child_indices, e));
+        t.child_indices = ptr::null_mut();
+    }
+    if !t.cell_centers.is_null() {
+        let _ = Box::from_raw(ptr::slice_from_raw_parts_mut(t.cell_centers, m * 3));
+        t.cell_centers = ptr::null_mut();
+    }
+    if !t.half_widths.is_null() {
+        let _ = Box::from_raw(ptr::slice_from_raw_parts_mut(t.half_widths, m));
+        t.half_widths = ptr::null_mut();
+    }
+    if !t.com.is_null() {
+        let _ = Box::from_raw(ptr::slice_from_raw_parts_mut(t.com, m * 3));
+        t.com = ptr::null_mut();
+    }
+    if !t.monopoles.is_null() {
+        let _ = Box::from_raw(ptr::slice_from_raw_parts_mut(t.monopoles, m));
+        t.monopoles = ptr::null_mut();
+    }
+    if !t.dipoles.is_null() {
+        let _ = Box::from_raw(ptr::slice_from_raw_parts_mut(t.dipoles, m * 3));
+        t.dipoles = ptr::null_mut();
+    }
+    if !t.quadrupoles.is_null() {
+        let _ = Box::from_raw(ptr::slice_from_raw_parts_mut(t.quadrupoles, m * 9));
+        t.quadrupoles = ptr::null_mut();
+    }
+    if !t.leaf_counts.is_null() {
+        let _ = Box::from_raw(ptr::slice_from_raw_parts_mut(t.leaf_counts, m));
+        t.leaf_counts = ptr::null_mut();
+    }
+    t.num_nodes = 0;
+    t.num_edges = 0;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_direct_nbody_parallel(
+    positions: *const f64,
+    charges: *const f64,
+    n: usize,
+    coupling: f64,
+    softening: f64,
+    num_threads: usize,
+    forces_out: *mut f64,
+    potentials_out: *mut f64,
+) -> c_int {
+    if positions.is_null()
+        || charges.is_null()
+        || forces_out.is_null()
+        || potentials_out.is_null()
+        || n == 0
+    {
+        return STATUS_INVALID_ARG;
+    }
+    match direct_nbody_parallel(
+        slice::from_raw_parts(positions, n * 3),
+        slice::from_raw_parts(charges, n),
+        n,
+        coupling,
+        softening,
+        num_threads,
+        slice::from_raw_parts_mut(forces_out, n * 3),
+        slice::from_raw_parts_mut(potentials_out, n),
+    ) {
+        Ok(()) => STATUS_OK,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_barnes_hut_parallel(
+    positions: *const f64,
+    charges: *const f64,
+    n: usize,
+    coupling: f64,
+    theta: f64,
+    softening: f64,
+    multipole_order: c_int,
+    max_leaf_size: usize,
+    num_threads: usize,
+    forces_out: *mut f64,
+    potentials_out: *mut f64,
+) -> c_int {
+    if positions.is_null()
+        || charges.is_null()
+        || forces_out.is_null()
+        || potentials_out.is_null()
+        || n == 0
+    {
+        return STATUS_INVALID_ARG;
+    }
+    match barnes_hut_parallel(
+        slice::from_raw_parts(positions, n * 3),
+        slice::from_raw_parts(charges, n),
+        n,
+        coupling,
+        theta,
+        softening,
+        multipole_order,
+        max_leaf_size,
+        num_threads,
+        slice::from_raw_parts_mut(forces_out, n * 3),
+        slice::from_raw_parts_mut(potentials_out, n),
+    ) {
+        Ok(()) => STATUS_OK,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_short_range_forces_parallel(
+    positions: *const f64,
+    charges: *const f64,
+    n: usize,
+    cutoff: f64,
+    potential_kind: c_int,
+    param1: f64,
+    param2: f64,
+    softening: f64,
+    box_lengths: *const f64,
+    num_threads: usize,
+    forces_out: *mut f64,
+    potentials_out: *mut f64,
+) -> c_int {
+    if positions.is_null()
+        || charges.is_null()
+        || forces_out.is_null()
+        || potentials_out.is_null()
+        || n == 0
+    {
+        return STATUS_INVALID_ARG;
+    }
+    let bl_opt = if box_lengths.is_null() {
+        None
+    } else {
+        let s = slice::from_raw_parts(box_lengths, 3);
+        Some([s[0], s[1], s[2]])
+    };
+    match short_range_forces_parallel(
+        slice::from_raw_parts(positions, n * 3),
+        slice::from_raw_parts(charges, n),
+        n,
+        cutoff,
+        potential_kind,
+        param1,
+        param2,
+        softening,
+        bl_opt,
+        num_threads,
+        slice::from_raw_parts_mut(forces_out, n * 3),
+        slice::from_raw_parts_mut(potentials_out, n),
+    ) {
+        Ok(()) => STATUS_OK,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_particle_mesh_parallel(
+    positions: *const f64,
+    charges: *const f64,
+    n: usize,
+    box_min: *const f64,
+    box_max: *const f64,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    coupling: f64,
+    cg_tol: f64,
+    cg_max_iter: usize,
+    num_threads: usize,
+    forces_out: *mut f64,
+    potentials_out: *mut f64,
+    cg_iters_out: *mut usize,
+) -> c_int {
+    if positions.is_null()
+        || charges.is_null()
+        || box_min.is_null()
+        || box_max.is_null()
+        || forces_out.is_null()
+        || potentials_out.is_null()
+        || n == 0
+    {
+        return STATUS_INVALID_ARG;
+    }
+    let bmin = slice::from_raw_parts(box_min, 3);
+    let bmax = slice::from_raw_parts(box_max, 3);
+    match particle_mesh_parallel(
+        slice::from_raw_parts(positions, n * 3),
+        slice::from_raw_parts(charges, n),
+        n,
+        [bmin[0], bmin[1], bmin[2]],
+        [bmax[0], bmax[1], bmax[2]],
+        nx,
+        ny,
+        nz,
+        coupling,
+        cg_tol,
+        cg_max_iter,
+        num_threads,
+        slice::from_raw_parts_mut(forces_out, n * 3),
+        slice::from_raw_parts_mut(potentials_out, n),
+    ) {
+        Ok(iters) => {
+            if !cg_iters_out.is_null() {
+                *cg_iters_out = iters;
+            }
+            STATUS_OK
+        }
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_boris_push_parallel(
+    positions: *const f64,
+    velocities: *const f64,
+    charges: *const f64,
+    masses: *const f64,
+    e_field: *const f64,
+    b_field: *const f64,
+    n: usize,
+    dt: f64,
+    num_threads: usize,
+    pos_out: *mut f64,
+    vel_out: *mut f64,
+) -> c_int {
+    if positions.is_null()
+        || velocities.is_null()
+        || charges.is_null()
+        || masses.is_null()
+        || e_field.is_null()
+        || b_field.is_null()
+        || pos_out.is_null()
+        || vel_out.is_null()
+        || n == 0
+    {
+        return STATUS_INVALID_ARG;
+    }
+    match boris_push_parallel(
+        slice::from_raw_parts(positions, n * 3),
+        slice::from_raw_parts(velocities, n * 3),
+        slice::from_raw_parts(charges, n),
+        slice::from_raw_parts(masses, n),
+        slice::from_raw_parts(e_field, n * 3),
+        slice::from_raw_parts(b_field, n * 3),
+        n,
+        dt,
+        num_threads,
+        slice::from_raw_parts_mut(pos_out, n * 3),
+        slice::from_raw_parts_mut(vel_out, n * 3),
+    ) {
+        Ok(()) => STATUS_OK,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_velocity_verlet_drift_parallel(
+    positions: *const f64,
+    velocities: *const f64,
+    forces: *const f64,
+    masses: *const f64,
+    n: usize,
+    dt: f64,
+    num_threads: usize,
+    pos_out: *mut f64,
+    half_vel_out: *mut f64,
+) -> c_int {
+    if positions.is_null()
+        || velocities.is_null()
+        || forces.is_null()
+        || masses.is_null()
+        || pos_out.is_null()
+        || half_vel_out.is_null()
+        || n == 0
+    {
+        return STATUS_INVALID_ARG;
+    }
+    match velocity_verlet_drift_parallel(
+        slice::from_raw_parts(positions, n * 3),
+        slice::from_raw_parts(velocities, n * 3),
+        slice::from_raw_parts(forces, n * 3),
+        slice::from_raw_parts(masses, n),
+        n,
+        dt,
+        num_threads,
+        slice::from_raw_parts_mut(pos_out, n * 3),
+        slice::from_raw_parts_mut(half_vel_out, n * 3),
+    ) {
+        Ok(()) => STATUS_OK,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn iem_velocity_verlet_kick_parallel(
+    half_velocities: *const f64,
+    forces_next: *const f64,
+    masses: *const f64,
+    n: usize,
+    dt: f64,
+    num_threads: usize,
+    vel_out: *mut f64,
+) -> c_int {
+    if half_velocities.is_null()
+        || forces_next.is_null()
+        || masses.is_null()
+        || vel_out.is_null()
+        || n == 0
+    {
+        return STATUS_INVALID_ARG;
+    }
+    match velocity_verlet_kick_parallel(
+        slice::from_raw_parts(half_velocities, n * 3),
+        slice::from_raw_parts(forces_next, n * 3),
+        slice::from_raw_parts(masses, n),
+        n,
+        dt,
+        num_threads,
+        slice::from_raw_parts_mut(vel_out, n * 3),
+    ) {
+        Ok(()) => STATUS_OK,
         Err(code) => code,
     }
 }
